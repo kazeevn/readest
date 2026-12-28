@@ -18,7 +18,7 @@ describe('Android launcher icon on low-resolution e-ink', () => {
   it('has a drawing of its own under the name the adaptive icon loads', () => {
     expect(existsSync(drawing)).toBe(true);
     const inset = parse(resolve(res, 'mipmap-anydpi-v26/ic_launcher.xml')).querySelector(
-      'foreground > inset',
+      'foreground inset',
     );
     expect(inset?.getAttribute('android:drawable')).toBe('@mipmap/ic_launcher_foreground');
   });
