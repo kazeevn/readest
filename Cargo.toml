@@ -87,3 +87,9 @@ turso_sync_sdk_kit = { git = "https://github.com/readest/turso", rev = "e2647e2d
 # LTO is deliberately NOT enabled: fat, thin and off all produce the same
 # .text once codegen-units is 1, so it would buy nothing but link time.
 codegen-units = 1
+
+# Readest embeds the frontend. Reuse unchanged Rust code when repackaging
+# assets or editing the app, keeping dependencies on the smaller profile above.
+[profile.release.package.Readest]
+incremental = true
+codegen-units = 16

@@ -96,6 +96,9 @@ android {
             }
         }
         getByName("release") {
+            if (project.findProperty("readestFork") == "true") {
+                applicationIdSuffix = ".dev"
+            }
             isMinifyEnabled = true
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("signing")
