@@ -1,5 +1,5 @@
 import React from 'react';
-import { LuRefreshCw, LuTrash2 } from 'react-icons/lu';
+import { LuFileUp, LuRefreshCw, LuTrash2 } from 'react-icons/lu';
 import { MdStop } from 'react-icons/md';
 import { PiDotsThreeVerticalBold } from 'react-icons/pi';
 
@@ -8,27 +8,88 @@ import { useDropdownContext } from '@/context/DropdownContext';
 import Menu from '@/components/Menu';
 import MenuItem from '@/components/MenuItem';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
+import { useEnv } from '@/context/EnvContext';
+import { useFileSelector } from '@/hooks/useFileSelector';
+import { eventDispatcher } from '@/utils/event';
 import { useTranslation } from '@/hooks/useTranslation';
 import {
   clearBookXRay,
+  importBookXRay,
   stopXRayUpdate,
   updateXRay,
   useXRayStore,
 } from '@/services/xray/xrayService';
 import { useBookXRay } from '../../hooks/useBookXRay';
 
-/**
- * The X-Ray tab's actions in the Notebook's header, once the book has an
- * X-Ray: Update, or Stop while it runs, and Clear. Before, the tab offers
- * Update in its middle.
- */
 const XRayMenu: React.FC<{ bookKey: string }> = ({ bookKey }) => {
   const _ = useTranslation();
   const iconSize18 = useResponsiveSize(18);
   const xray = useBookXRay(bookKey);
   const running = useXRayStore((s) => s.updates[bookKey.split('-')[0]!]?.running);
   const dropdown = useDropdownContext();
-  if (!xray) return null;
+  const { appService } = useEnv();
+  const { selectFiles } = useFileSelector(appService, _);
+  const [importing, setImporting] = React.useState(false);
+
+  const pickFile = async () => {
+    if (!appService || running || importing) return;
+    setImporting(true);
+    try {
+      const { files, error } = await selectFiles({
+        type: 'generic',
+        accept: '.json,application/json',
+        extensions: ['json'],
+        multiple: false,
+        dialogTitle: _('Import X-Ray'),
+      });
+      if (error) throw new Error(error);
+      const [picked] = files;
+      if (!picked) return;
+      const content = picked.file
+        ? await picked.file.text()
+        : ((await appService.readFile(picked.path!, 'None', 'text')) as string);
+      const result = await importBookXRay(
+        bookKey,
+        content,
+        _('Replace this book’s X-Ray? This also affects devices that sync Book Data.'),
+      );
+      if (result === 'cancelled') return;
+      const messages = {
+        imported: _('X-Ray imported.'),
+        invalid: _('Invalid X-Ray file.'),
+        mismatch: _('This X-Ray belongs to a different book or edition.'),
+      };
+      eventDispatcher.dispatch('toast', {
+        type: result === 'imported' ? 'success' : 'warning',
+        message: messages[result],
+        timeout: 3000,
+      });
+    } catch (error) {
+      console.warn('Failed to import X-Ray', error);
+      eventDispatcher.dispatch('toast', {
+        type: 'error',
+        message: _('Failed to import X-Ray.'),
+        timeout: 3000,
+      });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  if (!xray)
+    return (
+      <button
+        type='button'
+        className='btn btn-ghost btn-sm'
+        disabled={running || importing}
+        onClick={pickFile}
+        aria-label={_('Import X-Ray')}
+        title={_('Import X-Ray')}
+      >
+        <LuFileUp size={iconSize18} />
+        {_('Import')}
+      </button>
+    );
   return (
     <>
       {/* The menu closes on Update: this is where a screen reader hears it run. */}
@@ -55,6 +116,13 @@ const XRayMenu: React.FC<{ bookKey: string }> = ({ bookKey }) => {
             Icon={running ? MdStop : LuRefreshCw}
             transient
             onClick={() => (running ? stopXRayUpdate(bookKey) : void updateXRay(bookKey))}
+          />
+          <MenuItem
+            label={_('Import X-Ray')}
+            Icon={LuFileUp}
+            transient
+            disabled={running || importing}
+            onClick={pickFile}
           />
           <MenuItem
             label={_('Clear X-Ray')}

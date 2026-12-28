@@ -270,10 +270,11 @@ describe('XRayView', () => {
   });
 
   // Before, the tab offers Update in its middle, and there is nothing to clear.
-  it('has no header menu before the book is read', async () => {
+  it('offers import directly before the book is read', async () => {
     h.xray = null;
     await renderHeader();
     expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Import X-Ray' })).toBeTruthy();
   });
 
   // #8229: per book, the X-Ray can show the whole book instead of what was read.

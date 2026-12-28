@@ -77,6 +77,7 @@ import {
   endQuoteVisit,
   getBookMentions,
   getBookXRay,
+  importBookXRay,
   openMention,
   openQuote,
   stopXRayUpdate,
@@ -153,6 +154,69 @@ beforeEach(async () => {
   __resetXRayStoreForTests();
 });
 afterEach(() => db.close());
+
+describe('importing a saved X-Ray', () => {
+  const makeBatch = (name: string, offset: number) => ({
+    position: offset,
+    endCfi: pageAt(0, offset),
+    data: {
+      entities: [
+        {
+          ...entity(name, name, 0, name === 'Иван' ? ['Ванька'] : []),
+          gender: 'male',
+          quotes: [{ text: name, cfi: pageAt(0, offset - 4) }],
+        },
+      ],
+      relationships: [],
+      events: [],
+    },
+  });
+  const first = makeBatch('Иван', 10);
+  const second = makeBatch('Яромир', 40);
+  const file = JSON.stringify({ bookHash: 'hash', batches: [first, second] });
+
+  it('works offline and respects reading progress and aliases', async () => {
+    h.token = null;
+    h.bookData = {};
+    h.location = pageAt(0, 15);
+    expect(await importBookXRay(BOOK, file, 'Replace?')).toBe('imported');
+    const visible = await getBookXRay(BOOK);
+    expect(visible?.find('Ванька')).toMatchObject({ name: 'Иван', gender: 'male' });
+    expect(visible?.find('Яромир')).toBeUndefined();
+    h.spoilerFree = false;
+    expect((await getBookXRay(BOOK))?.entities).toHaveLength(2);
+    expect(h.generateChatText).not.toHaveBeenCalled();
+  });
+
+  it('validates the edition, content, and both sort orders before replacing anything', async () => {
+    h.bookData = {};
+    h.location = pageAt(0, 50);
+    await importBookXRay(BOOK, file, 'Replace?');
+    const ask = vi.fn().mockResolvedValue(false);
+    h.appService['ask'] = ask;
+    expect(await importBookXRay('other-1', file, 'Replace?')).toBe('mismatch');
+    for (const batches of [
+      [],
+      [first, first],
+      [first, { ...second, endCfi: pageAt(0, 9) }],
+      [{ ...first, endCfi: 'bogus' }],
+      [{ ...first, data: {} }],
+      [{ ...first, data: { entities: [], relationships: [], events: [] } }],
+    ]) {
+      expect(
+        await importBookXRay(BOOK, JSON.stringify({ bookHash: 'hash', batches }), 'Replace?'),
+      ).toBe('invalid');
+    }
+    expect(ask).not.toHaveBeenCalled();
+    const shorter = JSON.stringify({ bookHash: 'hash', batches: [first] });
+    expect(await importBookXRay(BOOK, shorter, 'Replace?')).toBe('cancelled');
+    expect(ask).toHaveBeenCalledWith('Replace?');
+    expect((await getBookXRay(BOOK))?.entities).toHaveLength(2);
+    ask.mockResolvedValue(true);
+    expect(await importBookXRay(BOOK, shorter, 'Replace?')).toBe('imported');
+    expect((await getBookXRay(BOOK))?.entities).toHaveLength(1);
+  });
+});
 
 describe('a book without text, such as a comic', () => {
   it('has no passages and no mentions', async () => {

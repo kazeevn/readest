@@ -377,6 +377,42 @@ export const syncBookXRay = async (bookKey: string): Promise<void> => {
   }
 };
 
+/** Import for the open edition only, including batches beyond the current page. */
+export const importBookXRay = async (
+  bookKey: string,
+  content: string,
+  replaceQuestion: string,
+): Promise<'invalid' | 'mismatch' | 'cancelled' | 'imported'> => {
+  const { parseXRayFile } = await import('./import');
+  const file = parseXRayFile(content);
+  if (!file) return 'invalid';
+  const bookHash = bookHashOf(bookKey);
+  if (file.bookHash !== bookHash) return 'mismatch';
+
+  const appService = await environmentConfig.getAppService();
+  const unlock = await lock(bookHash);
+  try {
+    const existing = (await getXRayEnd(appService, bookHash)).position >= 0;
+    if (existing && !(await appService.ask(replaceQuestion))) return 'cancelled';
+    const generation = await getXRayGeneration(appService, bookHash);
+    // Replacing an existing index starts a new history, just like Clear.
+    await replaceXRay(
+      appService,
+      bookHash,
+      existing ? Math.max(Date.now(), generation + 1) : generation,
+      file.batches,
+    );
+    await checkpointXRay(appService);
+    useXRayStore.setState(({ updates }) => ({
+      updates: { ...updates, [bookHash]: { running: false } },
+    }));
+    bump(bookHash);
+    return 'imported';
+  } finally {
+    unlock();
+  }
+};
+
 /**
  * Forgets a book's X-Ray, on every device it syncs to, once the reader
  * confirms `question`, or `syncedQuestion` while it syncs somewhere.
