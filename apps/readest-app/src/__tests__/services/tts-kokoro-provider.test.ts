@@ -3,11 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-import {
-  KokoroSpeechProvider,
-  kokoroBoundaries,
-  kokoroVoice,
-} from '@/services/tts/providers/kokoro';
+import { KokoroSpeechProvider, kokoroVoice } from '@/services/tts/providers/kokoro';
+import { wordBoundaries } from '@/services/tts/providers/onDevice';
 import { SpeechSynthesisPermanentError } from '@/services/tts/providers/types';
 
 // A WAV of `samples` silent samples, base64-encoded as the plugin sends it.
@@ -80,7 +77,7 @@ describe('KokoroSpeechProvider', () => {
 
   it('turns word starts into boundaries', () => {
     expect(
-      kokoroBoundaries(
+      wordBoundaries(
         'Hello there',
         [
           [0, 0, 5],

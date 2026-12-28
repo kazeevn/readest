@@ -13,25 +13,26 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-// Kokoro TTS (io.github.kazeevn.kokorotts) synthesizes through its content
-// provider instead of the system TTS API: the system engine queue only starts
-// the next utterance once the previous one has nearly finished playing, while
-// the provider answers any sentence at once, so readest buffers ahead and plays
-// the audio itself. Wire format: see SynthesisProvider in the Kokoro app.
-class KokoroClient(private val context: Context) {
-    companion object {
-        const val AUTHORITY = "io.github.kazeevn.kokorotts.synthesis"
-        private val SYNTHESIZE_URI: Uri = Uri.parse("content://$AUTHORITY/synthesize")
-    }
-
-    class Voices(val ids: List<String>, val defaultVoice: String, val sampleRate: Int)
-
+// A speech engine in an app of its own (Kokoro TTS, CosyVoice) that synthesizes
+// through its content provider instead of the system TTS API: the system engine
+// queue only starts the next utterance once the previous one has nearly finished
+// playing, while the provider answers any sentence at once, so readest buffers
+// ahead and plays the audio itself. Wire format: see SynthesisProvider in the
+// engine's app.
+class SynthesisAppClient(
+    private val context: Context,
+    private val authority: String,
+    private val appName: String,
+) {
     class Speech(val wav: ByteArray, val words: JSONArray)
 
-    class KokoroException(message: String) : IOException(message)
+    class SynthesisException(message: String) : IOException(message)
+
+    private val synthesizeUri: Uri = Uri.parse("content://$authority/synthesize")
+    @Volatile private var sampleRate = 24000
 
     // Unstable on purpose: a stable reference would take readest down with the
-    // Kokoro process if the latter died (it is large and the first one the
+    // engine's process if the latter died (it is large and the first one the
     // low-memory killer picks). Held between requests so the engine process
     // shares readest's priority instead of being cached and killed.
     private var client: ContentProviderClient? = null
@@ -39,8 +40,8 @@ class KokoroClient(private val context: Context) {
     @Synchronized
     private fun client(): ContentProviderClient =
         client
-            ?: context.contentResolver.acquireUnstableContentProviderClient(AUTHORITY)?.also { client = it }
-            ?: throw KokoroException("Kokoro TTS is not installed")
+            ?: context.contentResolver.acquireUnstableContentProviderClient(authority)?.also { client = it }
+            ?: throw SynthesisException("$appName is not installed")
 
     @Synchronized
     fun release() {
@@ -52,19 +53,20 @@ class KokoroClient(private val context: Context) {
         try {
             block(client())
         } catch (e: DeadObjectException) {
-            // The Kokoro process died: reconnect once, which restarts it.
+            // The engine's process died: reconnect once, which restarts it.
             release()
             block(client())
         }
 
-    fun voices(): Voices? {
+    // What the app says about its voices, or null when it is not installed.
+    fun voices(): Bundle? {
         val result = try {
             withClient { it.call("voices", null, null) }
-        } catch (e: KokoroException) {
+        } catch (e: SynthesisException) {
             return null
         } ?: return null
-        val ids = result.getStringArray("voices")?.toList() ?: return null
-        return Voices(ids, result.getString("default") ?: "", result.getInt("sampleRate", 24000))
+        sampleRate = result.getInt("sampleRate", sampleRate)
+        return result
     }
 
     fun cancel(id: String) {
@@ -75,14 +77,15 @@ class KokoroClient(private val context: Context) {
     }
 
     // Blocking: returns once the whole sentence is synthesized.
-    fun synthesize(id: String, text: String, voice: String, sampleRate: Int): Speech {
+    fun synthesize(id: String, text: String, voice: String, language: String?): Speech {
         val opts = Bundle().apply {
             putString("id", id)
             putString("text", text)
             putString("voice", voice)
+            putString("language", language)
         }
-        val afd = withClient { it.openTypedAssetFileDescriptor(SYNTHESIZE_URI, "*/*", opts) }
-            ?: throw KokoroException("Kokoro TTS returned no stream")
+        val afd = withClient { it.openTypedAssetFileDescriptor(synthesizeUri, "*/*", opts) }
+            ?: throw SynthesisException("$appName returned no stream")
         val pcm = ByteArrayOutputStream()
         val words = JSONArray()
         DataInputStream(afd.createInputStream().buffered()).use { input ->
@@ -98,19 +101,19 @@ class KokoroClient(private val context: Context) {
                             pcm.write(bytes)
                         }
                         'E' -> break@loop
-                        'X' -> throw KokoroException(input.readUTF())
-                        else -> throw KokoroException("Unexpected record '$tag'")
+                        'X' -> throw SynthesisException(input.readUTF())
+                        else -> throw SynthesisException("Unexpected record '$tag'")
                     }
                 }
             } catch (e: EOFException) {
-                throw KokoroException("Kokoro TTS stream ended early")
+                throw SynthesisException("$appName stream ended early")
             }
         }
-        return Speech(wav(pcm.toByteArray(), sampleRate), words)
+        return Speech(wav(pcm.toByteArray()), words)
     }
 
     // 16-bit mono PCM in a WAV container, for decodeAudioData.
-    private fun wav(pcm: ByteArray, sampleRate: Int): ByteArray {
+    private fun wav(pcm: ByteArray): ByteArray {
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(36 + pcm.size); put("WAVE".toByteArray())
             put("fmt ".toByteArray()); putInt(16); putShort(1); putShort(1)

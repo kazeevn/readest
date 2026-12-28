@@ -4,7 +4,8 @@
     <intent>
       <action android:name="android.intent.action.TTS_SERVICE" />
     </intent>
-    <!-- Kokoro TTS direct synthesis (KokoroClient) -->
+    <!-- Direct synthesis in the Kokoro TTS and CosyVoice apps (SynthesisAppClient) -->
     <provider android:authorities="io.github.kazeevn.kokorotts.synthesis" />
+    <provider android:authorities="io.github.kazeevn.cosyvoice.synthesis" />
   </queries>
 </manifest>

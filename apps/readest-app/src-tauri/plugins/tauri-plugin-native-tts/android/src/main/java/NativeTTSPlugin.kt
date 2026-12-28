@@ -130,14 +130,15 @@ class SetMediaSessionActiveArgs {
 }
 
 @InvokeArg
-class KokoroSynthesizeArgs {
+class AppSynthesizeArgs {
     var id: String? = null
     var text: String? = null
     var voice: String? = null
+    var language: String? = null
 }
 
 @InvokeArg
-class KokoroCancelArgs {
+class AppCancelArgs {
     var id: String? = null
 }
 
@@ -661,46 +662,71 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // Kokoro TTS, synthesized ahead through its content provider and played by
-    // the web audio pipeline (see KokoroClient). No Rust commands: invoked as
-    // plugin:native-tts|kokoro_*, which reach these camelCased methods.
-    private val kokoro = KokoroClient(activity.applicationContext)
-    @Volatile private var kokoroSampleRate = 24000
+    // Engines in apps of their own, synthesized ahead through their content
+    // providers and played by the web audio pipeline (see SynthesisAppClient).
+    // No Rust commands: invoked as plugin:native-tts|kokoro_* and cosyvoice_*,
+    // which reach these camelCased methods.
+    private val kokoro = SynthesisAppClient(
+        activity.applicationContext, "io.github.kazeevn.kokorotts.synthesis", "Kokoro TTS")
+    private val cosyVoice = SynthesisAppClient(
+        activity.applicationContext, "io.github.kazeevn.cosyvoice.synthesis", "CosyVoice")
 
     @Command
-    fun kokoroVoices(invoke: Invoke) {
+    fun kokoroVoices(invoke: Invoke) = appVoices(kokoro, invoke)
+
+    @Command
+    fun kokoroSynthesize(invoke: Invoke) = appSynthesize(kokoro, invoke)
+
+    @Command
+    fun kokoroCancel(invoke: Invoke) = appCancel(kokoro, invoke)
+
+    @Command
+    fun cosyvoiceVoices(invoke: Invoke) = appVoices(cosyVoice, invoke)
+
+    @Command
+    fun cosyvoiceSynthesize(invoke: Invoke) = appSynthesize(cosyVoice, invoke)
+
+    @Command
+    fun cosyvoiceCancel(invoke: Invoke) = appCancel(cosyVoice, invoke)
+
+    private fun appVoices(app: SynthesisAppClient, invoke: Invoke) {
         coroutineScope.launch(Dispatchers.IO) {
-            val voices = kokoro.voices()
-            if (voices != null) kokoroSampleRate = voices.sampleRate
-            invoke.resolve(JSObject().apply {
-                put("voices", JSONArray(voices?.ids ?: emptyList<String>()))
-                put("defaultVoice", voices?.defaultVoice ?: "")
-            })
+            try {
+                val info = app.voices()
+                fun strings(key: String) = JSONArray(info?.getStringArray(key)?.toList() ?: emptyList<String>())
+                invoke.resolve(JSObject().apply {
+                    put("voices", strings("voices"))
+                    put("defaultVoice", info?.getString("default") ?: "")
+                    // CosyVoice only: Kokoro's voice ids spell both.
+                    put("names", strings("names"))
+                    put("languages", strings("languages"))
+                })
+            } catch (e: Exception) {
+                invoke.reject("Exception getting voices: ${e.message}")
+            }
         }
     }
 
-    @Command
-    fun kokoroSynthesize(invoke: Invoke) {
-        val args = invoke.parseArgs(KokoroSynthesizeArgs::class.java)
+    private fun appSynthesize(app: SynthesisAppClient, invoke: Invoke) {
+        val args = invoke.parseArgs(AppSynthesizeArgs::class.java)
         coroutineScope.launch(Dispatchers.IO) {
             try {
-                val speech = kokoro.synthesize(args.id ?: "", args.text ?: "", args.voice ?: "", kokoroSampleRate)
+                val speech = app.synthesize(args.id ?: "", args.text ?: "", args.voice ?: "", args.language)
                 invoke.resolve(JSObject().apply {
                     put("audio", Base64.encodeToString(speech.wav, Base64.NO_WRAP))
                     put("words", speech.words)
                 })
             } catch (e: Exception) {
-                Log.w(TAG, "Kokoro synthesis failed", e)
-                invoke.reject(e.message ?: "Kokoro synthesis failed")
+                Log.w(TAG, "Synthesis in the engine's app failed", e)
+                invoke.reject(e.message ?: "Synthesis failed")
             }
         }
     }
 
-    @Command
-    fun kokoroCancel(invoke: Invoke) {
-        val args = invoke.parseArgs(KokoroCancelArgs::class.java)
+    private fun appCancel(app: SynthesisAppClient, invoke: Invoke) {
+        val args = invoke.parseArgs(AppCancelArgs::class.java)
         coroutineScope.launch(Dispatchers.IO) {
-            args.id?.let { kokoro.cancel(it) }
+            args.id?.let { app.cancel(it) }
             invoke.resolve()
         }
     }
@@ -1192,6 +1218,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
             eventChannels.clear()
 
             kokoro.release()
+            cosyVoice.release()
 
             Log.d(TAG, "TTS engine shut down due to idle timeout")
         } catch (e: Exception) {
@@ -1218,6 +1245,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
             playoutPlayer?.release()
             playoutPlayer = null
             kokoro.release()
+            cosyVoice.release()
 
             Log.d(TAG, "Plugin destroyed successfully")
         } catch (e: Exception) {
