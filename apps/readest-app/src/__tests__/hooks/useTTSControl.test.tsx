@@ -230,6 +230,7 @@ vi.mock('@/services/tts', () => ({
       setSentenceGap: vi.fn(),
       setParagraphGap: vi.fn(),
       supportsGapControl: vi.fn().mockReturnValue(false),
+      prepareVoice: vi.fn((): true | Promise<boolean> => true),
       setVoice: vi.fn(),
       setTargetLang: vi.fn(),
       speak: vi.fn(),
@@ -645,6 +646,36 @@ describe('useTTSControl changing the voice', () => {
     });
     expect(controller.setVoice).toHaveBeenCalledWith('edge:en-US-GuyNeural', 'en');
     await waitFor(() => expect(controller.start).toHaveBeenCalled());
+  });
+
+  it('reads on with the voice in use when the picked one is still to be downloaded', async () => {
+    render(<ApiHarness />);
+    await act(async () => {
+      const started = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      await started;
+    });
+    const controller = ttsControllerInstances.at(-1) as {
+      state: string;
+      stop: ReturnType<typeof vi.fn>;
+      setVoice: ReturnType<typeof vi.fn>;
+      prepareVoice: ReturnType<typeof vi.fn>;
+    };
+    controller.state = 'playing';
+    controller.stop.mockClear();
+    controller.prepareVoice.mockResolvedValue(false);
+    const toast = vi.fn();
+    eventDispatcher.on('toast', toast);
+    let isSet: boolean | undefined;
+    await act(async () => {
+      isSet = await hookApi!.handleSetVoice('mlkit:en-us-x-star12', 'en-US');
+    });
+    eventDispatcher.off('toast', toast);
+    expect(isSet).toBe(false);
+    expect(controller.stop).not.toHaveBeenCalled();
+    expect(controller.setVoice).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledOnce();
   });
 
   it('plays the silent audio inside the tap, before stopping to switch voices', async () => {

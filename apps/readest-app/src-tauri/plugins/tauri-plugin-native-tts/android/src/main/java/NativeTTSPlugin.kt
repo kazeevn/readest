@@ -689,6 +689,65 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun cosyvoiceCancel(invoke: Invoke) = appCancel(cosyVoice, invoke)
 
+    // Google's on-device voices (see MlKitTtsClient), played the same way.
+    private val mlKit = MlKitTtsClient(activity.applicationContext, coroutineScope)
+
+    @Command
+    fun mlkitVoices(invoke: Invoke) {
+        coroutineScope.launch {
+            try {
+                val voices = mlKit.voices().map { voice ->
+                    JSObject().apply {
+                        put("name", voice.name)
+                        put("lang", voice.locale.toLanguageTag())
+                        put("gender", voice.gender.name.lowercase())
+                    }
+                }
+                invoke.resolve(JSObject().apply { put("voices", JSONArray(voices)) })
+            } catch (e: Exception) {
+                invoke.reject("Exception getting voices: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun mlkitPrepare(invoke: Invoke) {
+        val args = invoke.parseArgs(AppSynthesizeArgs::class.java)
+        coroutineScope.launch {
+            try {
+                val ready = mlKit.prepare(args.voice ?: "")
+                invoke.resolve(JSObject().apply { put("ready", ready) })
+            } catch (e: Exception) {
+                invoke.reject("Exception preparing voice: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun mlkitSynthesize(invoke: Invoke) {
+        val args = invoke.parseArgs(AppSynthesizeArgs::class.java)
+        coroutineScope.launch {
+            try {
+                val speech = mlKit.synthesize(args.id ?: "", args.text ?: "", args.voice ?: "")
+                val audio = withContext(Dispatchers.Default) { Base64.encodeToString(speech.wav, Base64.NO_WRAP) }
+                invoke.resolve(JSObject().apply {
+                    put("audio", audio)
+                    put("words", speech.words)
+                    put("standIn", speech.standIn)
+                })
+            } catch (e: Exception) {
+                Log.w(TAG, "ML Kit synthesis failed", e)
+                invoke.reject(e.message ?: "Synthesis failed")
+            }
+        }
+    }
+
+    @Command
+    fun mlkitCancel(invoke: Invoke) {
+        invoke.parseArgs(AppCancelArgs::class.java).id?.let { mlKit.cancel(it) }
+        invoke.resolve()
+    }
+
     private fun appVoices(app: SynthesisAppClient, invoke: Invoke) {
         coroutineScope.launch(Dispatchers.IO) {
             try {
@@ -1219,6 +1278,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
 
             kokoro.release()
             cosyVoice.release()
+            mlKit.release()
 
             Log.d(TAG, "TTS engine shut down due to idle timeout")
         } catch (e: Exception) {
@@ -1246,6 +1306,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
             playoutPlayer = null
             kokoro.release()
             cosyVoice.release()
+            mlKit.release()
 
             Log.d(TAG, "Plugin destroyed successfully")
         } catch (e: Exception) {

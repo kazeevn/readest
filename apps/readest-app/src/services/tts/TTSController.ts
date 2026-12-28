@@ -37,6 +37,7 @@ import {
   TTSMark,
   TTSRoles,
   TTSVoice,
+  TTSVoicesGroup,
 } from './types';
 import { createTTSNodeFilter } from './nodeFilter';
 import { expandRangeOverRuby } from '@/utils/ruby';
@@ -52,6 +53,7 @@ import { ReadestVoiceProvider } from './providers/readest';
 import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
 import { CosyVoiceSpeechProvider } from './providers/cosyvoice';
 import { KokoroSpeechProvider } from './providers/kokoro';
+import { MLKitSpeechProvider } from './providers/mlkit';
 import type { CustomTTSService } from '@/types/customTTS';
 import { getSignedInToken, isCustomTTSAllowed } from '@/utils/access';
 import { SectionTimeline, TimelineSentence } from './SectionTimeline';
@@ -461,20 +463,17 @@ export class TTSController extends EventTarget {
   // of store imports.
   #customTTSServices: () => CustomTTSService[] = () => [];
   ttsNativeClient: NativeTTSClient | null = null;
-  // Kokoro TTS on the device (Android, when the Kokoro app is installed),
-  // synthesized ahead through its content provider: like custom services,
-  // never the default engine, only chosen by picking one of its voices.
-  ttsKokoroClient: BufferedTTSClient | null = null;
-  // CosyVoice on the device, through the CosyVoice app: the same way.
-  ttsCosyVoiceClient: BufferedTTSClient | null = null;
+  // Speech engines on the device (Android): Kokoro TTS and CosyVoice, when
+  // their apps are installed, and Google's ML Kit voices. Synthesized ahead;
+  // like custom services, never the default engine, only chosen by picking one
+  // of their voices. In the order the picker lists them.
+  #onDeviceEngines: { client: BufferedTTSClient; voices: TTSVoice[] }[] = [];
   ttsMediaOverlayClient: MediaOverlayClient;
   ttsWebVoices: TTSVoice[] = [];
   ttsEdgeVoices: TTSVoice[] = [];
   ttsReadestVoices: TTSVoice[] = [];
   ttsCustomVoices: TTSVoice[] = [];
   ttsNativeVoices: TTSVoice[] = [];
-  ttsKokoroVoices: TTSVoice[] = [];
-  ttsCosyVoiceVoices: TTSVoice[] = [];
   ttsTargetLang: string = '';
   // The clients whose init succeeded, in priority order.
   #availableClients: TTSClient[] = [];
@@ -521,12 +520,14 @@ export class TTSController extends EventTarget {
       this.ttsNativeClient = new NativeTTSClient(this);
     }
     if (appService?.isAndroidApp) {
-      this.ttsKokoroClient = new BufferedTTSClient(new KokoroSpeechProvider(), this, appService);
-      this.ttsCosyVoiceClient = new BufferedTTSClient(
+      this.#onDeviceEngines = [
+        new KokoroSpeechProvider(),
         new CosyVoiceSpeechProvider(),
-        this,
-        appService,
-      );
+        new MLKitSpeechProvider(),
+      ].map((provider) => ({
+        client: new BufferedTTSClient(provider, this, appService),
+        voices: [],
+      }));
     }
     this.ttsMediaOverlayClient = new MediaOverlayClient(this, appService);
     this.ttsClient = this.ttsWebClient;
@@ -825,12 +826,9 @@ export class TTSController extends EventTarget {
       ? withinEngineTimeout(this.ttsNativeClient.init(), false)
       : undefined;
     const webReady = withinEngineTimeout(this.ttsWebClient.init(), false);
-    const kokoroReady = this.ttsKokoroClient
-      ? withinEngineTimeout(this.ttsKokoroClient.init(), false)
-      : undefined;
-    const cosyVoiceReady = this.ttsCosyVoiceClient
-      ? withinEngineTimeout(this.ttsCosyVoiceClient.init(), false)
-      : undefined;
+    const onDeviceReady = this.#onDeviceEngines.map(({ client }) =>
+      withinEngineTimeout(client.init(), false),
+    );
     if (await edgeReady) {
       availableClients.push(this.ttsEdgeClient);
     }
@@ -850,13 +848,10 @@ export class TTSController extends EventTarget {
     if (customOk) {
       availableClients.push(this.ttsCustomClient);
     }
-    if (this.ttsKokoroClient && (await kokoroReady)) {
-      availableClients.push(this.ttsKokoroClient);
-      this.ttsKokoroVoices = await this.ttsKokoroClient.getAllVoices();
-    }
-    if (this.ttsCosyVoiceClient && (await cosyVoiceReady)) {
-      availableClients.push(this.ttsCosyVoiceClient);
-      this.ttsCosyVoiceVoices = await this.ttsCosyVoiceClient.getAllVoices();
+    for (const [i, engine] of this.#onDeviceEngines.entries()) {
+      if (!(await onDeviceReady[i])) continue;
+      availableClients.push(engine.client);
+      engine.voices = await engine.client.getAllVoices();
     }
     this.ttsClient = availableClients[0] || this.ttsWebClient;
     const preferredClientName = TTSUtils.getPreferredClient();
@@ -2015,8 +2010,7 @@ export class TTSController extends EventTarget {
     this.ttsEdgeClient.setSentenceGap(sec);
     this.ttsReadestClient.setSentenceGap(sec);
     this.ttsCustomClient.setSentenceGap(sec);
-    this.ttsKokoroClient?.setSentenceGap(sec);
-    this.ttsCosyVoiceClient?.setSentenceGap(sec);
+    for (const { client } of this.#onDeviceEngines) client.setSentenceGap(sec);
   }
 
   // Paragraph-to-paragraph gap of every synthesized voice, in wall-clock
@@ -2029,8 +2023,7 @@ export class TTSController extends EventTarget {
     this.ttsEdgeClient.setParagraphGap(sec);
     this.ttsReadestClient.setParagraphGap(sec);
     this.ttsCustomClient.setParagraphGap(sec);
-    this.ttsKokoroClient?.setParagraphGap(sec);
-    this.ttsCosyVoiceClient?.setParagraphGap(sec);
+    for (const { client } of this.#onDeviceEngines) client.setParagraphGap(sec);
     // The native client queues it as silence before the next paragraph.
     this.ttsNativeClient?.setParagraphGap(sec);
   }
@@ -3465,8 +3458,9 @@ export class TTSController extends EventTarget {
     if (
       (this.ttsClient === this.ttsReadestClient && !speaks(this.ttsReadestVoices)) ||
       (this.ttsClient === this.ttsCustomClient && !speaks(this.ttsCustomVoices)) ||
-      (this.ttsClient === this.ttsKokoroClient && !speaks(this.ttsKokoroVoices)) ||
-      (this.ttsClient === this.ttsCosyVoiceClient && !speaks(this.ttsCosyVoiceVoices))
+      this.#onDeviceEngines.some(
+        ({ client, voices }) => this.ttsClient === client && !speaks(voices),
+      )
     ) {
       this.ttsClient = this.ttsEdgeClient.initialized ? this.ttsEdgeClient : this.ttsWebClient;
     }
@@ -3479,8 +3473,9 @@ export class TTSController extends EventTarget {
     if (this.ttsCustomClient.initialized) this.ttsCustomClient.setPrimaryLang(lang);
     if (this.ttsWebClient.initialized) this.ttsWebClient.setPrimaryLang(lang);
     if (this.ttsNativeClient?.initialized) this.ttsNativeClient?.setPrimaryLang(lang);
-    if (this.ttsKokoroClient?.initialized) this.ttsKokoroClient.setPrimaryLang(lang);
-    if (this.ttsCosyVoiceClient?.initialized) this.ttsCosyVoiceClient.setPrimaryLang(lang);
+    for (const { client } of this.#onDeviceEngines) {
+      if (client.initialized) client.setPrimaryLang(lang);
+    }
     if (this.ttsMediaOverlayClient.initialized) this.ttsMediaOverlayClient.setPrimaryLang(lang);
   }
 
@@ -3524,17 +3519,16 @@ export class TTSController extends EventTarget {
     const ttsCustomVoices = this.ttsCustomClient.initialized
       ? (await this.ttsCustomClient.getVoices(lang)).filter((group) => group.voices.length > 0)
       : [];
-    const ttsKokoroVoices = this.ttsKokoroClient?.initialized
-      ? (await this.ttsKokoroClient.getVoices(lang)).filter((group) => group.voices.length > 0)
-      : [];
-    const ttsCosyVoiceVoices = this.ttsCosyVoiceClient?.initialized
-      ? (await this.ttsCosyVoiceClient.getVoices(lang)).filter((group) => group.voices.length > 0)
-      : [];
+    const onDeviceVoices: TTSVoicesGroup[] = [];
+    for (const { client } of this.#onDeviceEngines) {
+      if (!client.initialized) continue;
+      const groups = await client.getVoices(lang);
+      onDeviceVoices.push(...groups.filter((group) => group.voices.length > 0));
+    }
 
     const voicesGroups = [
       ...narrationVoices,
-      ...ttsKokoroVoices,
-      ...ttsCosyVoiceVoices,
+      ...onDeviceVoices,
       ...ttsCustomVoices,
       ...ttsReadestVoices,
       ...ttsEdgeVoices,
@@ -3542,6 +3536,18 @@ export class TTSController extends EventTarget {
       ...ttsWebVoices,
     ];
     return voicesGroups;
+  }
+
+  #onDeviceEngineOf(voiceId: string) {
+    return this.#onDeviceEngines.find(
+      ({ client, voices }) => client.initialized && voices.some((voice) => voice.id === voiceId),
+    );
+  }
+
+  // Whether a voice about to be picked can speak: see SpeechProvider. Known at
+  // once for every engine but those on the device.
+  prepareVoice(voiceId: string): true | Promise<boolean> {
+    return this.#onDeviceEngineOf(voiceId)?.client.prepareVoice(voiceId) ?? true;
   }
 
   async setVoice(voiceId: string, lang: string) {
@@ -3578,14 +3584,7 @@ export class TTSController extends EventTarget {
       voiceId !== '' &&
       this.ttsCustomClient.initialized &&
       this.ttsCustomVoices.some((voice) => voice.id === voiceId);
-    const useKokoroTTS =
-      voiceId !== '' &&
-      !!this.ttsKokoroClient?.initialized &&
-      this.ttsKokoroVoices.some((voice) => voice.id === voiceId);
-    const useCosyVoiceTTS =
-      voiceId !== '' &&
-      !!this.ttsCosyVoiceClient?.initialized &&
-      this.ttsCosyVoiceVoices.some((voice) => voice.id === voiceId);
+    const onDeviceEngine = this.#onDeviceEngineOf(voiceId);
     const useReadestTTS =
       voiceId !== '' &&
       this.ttsReadestClient.initialized &&
@@ -3596,11 +3595,8 @@ export class TTSController extends EventTarget {
     const useNativeTTS = !!this.ttsNativeVoices.find(
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
-    if (useKokoroTTS && this.ttsKokoroClient) {
-      this.ttsClient = this.ttsKokoroClient;
-      await this.ttsClient.setRate(this.ttsRate);
-    } else if (useCosyVoiceTTS && this.ttsCosyVoiceClient) {
-      this.ttsClient = this.ttsCosyVoiceClient;
+    if (onDeviceEngine) {
+      this.ttsClient = onDeviceEngine.client;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useCustomTTS) {
       this.ttsClient = this.ttsCustomClient;
@@ -4106,11 +4102,8 @@ export class TTSController extends EventTarget {
     if (this.ttsNativeClient?.initialized) {
       await this.ttsNativeClient.shutdown();
     }
-    if (this.ttsKokoroClient?.initialized) {
-      await this.ttsKokoroClient.shutdown();
-    }
-    if (this.ttsCosyVoiceClient?.initialized) {
-      await this.ttsCosyVoiceClient.shutdown();
+    for (const { client } of this.#onDeviceEngines) {
+      if (client.initialized) await client.shutdown();
     }
     if (this.ttsMediaOverlayClient.initialized) {
       await this.ttsMediaOverlayClient.shutdown();

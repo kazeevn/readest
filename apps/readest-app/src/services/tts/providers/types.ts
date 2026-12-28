@@ -90,6 +90,9 @@ export interface SpeechProvider {
   // The voice that takes over from one the provider no longer offers, so a
   // choice saved under the old id follows it. Undefined when there is none.
   replacementVoiceId?(voiceId: string): string | undefined;
+  // Asked when a voice is picked: false when it cannot speak yet, its download
+  // set off, so that the voice in use keeps reading. Absent: always ready.
+  prepareVoice?(voiceId: string): Promise<boolean>;
   // The order the picker lists a language's voices in. Absent: the reader's
   // locale first, then by name.
   compareVoices?(a: TTSVoice, b: TTSVoice): number;

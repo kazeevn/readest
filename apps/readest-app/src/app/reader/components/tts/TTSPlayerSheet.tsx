@@ -140,7 +140,8 @@ type TTSPlayerSheetProps = {
   // `readingEngine`: only the voices of the engine reading now.
   onGetVoices: (lang: string, readingEngine?: boolean) => Promise<TTSVoicesGroup[]>;
   // `resume`: start reading again with the voice (a preview stopped reading).
-  onSetVoice: (voice: string, lang: string, resume?: boolean) => void;
+  // Resolves to false when the voice cannot be used yet and was not set.
+  onSetVoice: (voice: string, lang: string, resume?: boolean) => Promise<boolean> | void;
   onGetVoiceId: () => string;
   // The voice the engine reads with, once it has resolved one.
   voiceId: string;
@@ -659,9 +660,15 @@ const TTSPlayerSheet = ({
       setView('main');
       return;
     }
-    onSetVoice(voice, lang, voicePreview.pausedReading);
-    setSelectedVoice(voice);
     const vs = getViewSettings(bookKey)!;
+    const { ttsVoice, ttsUseNarration } = vs;
+    void onSetVoice(voice, lang, voicePreview.pausedReading)?.then((isSet) => {
+      if (isSet) return;
+      setSelectedVoice(selectedVoice);
+      const now = getViewSettings(bookKey);
+      if (now) setViewSettings(bookKey, { ...now, ttsVoice, ttsUseNarration });
+    });
+    setSelectedVoice(voice);
     vs.ttsVoice = voice;
     // Remember per book whether the reader wants its own narrator or a
     // synthetic voice; ttsVoice alone can't say, since it inherits the global

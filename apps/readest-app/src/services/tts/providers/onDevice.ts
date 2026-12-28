@@ -1,6 +1,6 @@
-// Engines that run on the device in an app of their own (the Kokoro TTS and
-// CosyVoice apps), reached through the app's synthesis content provider
-// (Android only) rather than the system TTS API. The system engine queue only
+// Engines that run on the device in an app of their own (Android only): the
+// Kokoro TTS and CosyVoice apps, reached through their synthesis content
+// providers, and Google's (ML Kit), rendering to files. The system engine queue only
 // synthesizes the next utterance once the one before has nearly finished
 // playing, so a slow on-device model leaves a pause between sentences; here
 // readest asks for sentences ahead and plays them through the buffered pipeline.
@@ -54,6 +54,14 @@ const decodeBase64 = (data: string): ArrayBuffer => {
 
 const abortError = () => new DOMException('Aborted', 'AbortError');
 
+export interface OnDeviceSpeech {
+  audio: string;
+  // [sample, char start, char end] of each word, if the engine says.
+  words: number[][];
+  // Another voice spoke, as the one asked for is not ready yet (ML Kit).
+  standIn?: boolean;
+}
+
 interface Entry {
   key: string;
   req: SpeechSynthesisRequest;
@@ -97,6 +105,8 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
   protected abstract engineVoice(voiceId: string): Record<string, string>;
   // Whether this is the voice chosen in the engine's own app.
   protected abstract isAppDefault(voiceId: string): boolean;
+  // Told of every sentence the engine has synthesized.
+  protected onSpeech(_voiceId: string, _speech: OnDeviceSpeech): void {}
 
   #loadVoices() {
     this.#voices ??= this.listVoices().catch((err) => {
@@ -255,14 +265,16 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
     entry.id = `${++this.#requestId}`;
     const { req } = entry;
     try {
-      const { audio: data, words } = await invoke<{ audio: string; words: number[][] }>(
-        `plugin:native-tts|${this.id}_synthesize`,
-        { id: entry.id, text: req.text, ...this.engineVoice(req.voice) },
-      );
-      const audio = decodeBase64(data);
+      const speech = await invoke<OnDeviceSpeech>(`plugin:native-tts|${this.id}_synthesize`, {
+        id: entry.id,
+        text: req.text,
+        ...this.engineVoice(req.voice),
+      });
+      this.onSpeech(req.voice, speech);
+      const audio = decodeBase64(speech.audio);
       const samples = (audio.byteLength - WAV_HEADER_BYTES) / 2;
       if (samples <= 0) throw new SpeechSynthesisPermanentError(`${this.label} produced no audio`);
-      const result = { audio, boundaries: wordBoundaries(req.text, words, samples) };
+      const result = { audio, boundaries: wordBoundaries(req.text, speech.words, samples) };
       entry.resolve(result);
       // Unless dropped meanwhile, it waits here to be played.
       if (this.#entries.get(entry.key) !== entry) return;

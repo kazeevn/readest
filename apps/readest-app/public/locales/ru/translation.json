@@ -3535,5 +3535,7 @@
   "Right Edge": "Правый край",
   "Unable to search {{dictionaries}}": "Не удалось выполнить поиск: {{dictionaries}}",
   "Advance One Page": "На одну страницу вперёд",
-  "Go Back One Page": "На одну страницу назад"
+  "Go Back One Page": "На одну страницу назад",
+  "Google is getting this voice ready, which can take an hour. Until then another voice reads.": "Google готовит этот голос, это может занять до часа. Пока читает другой голос.",
+  "Google is downloading this voice, which can take up to an hour. Choose it again then.": "Google загружает этот голос, это может занять до часа. Выберите его снова позже."
 }

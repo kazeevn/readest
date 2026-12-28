@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FoliateView } from '@/types/view';
 import type { AppService } from '@/types/system';
 
-// The on-device engines (the Kokoro and CosyVoice apps) as the controller
+// The on-device engines (Kokoro, CosyVoice, Google's ML Kit) as the controller
 // offers them: real clients and providers, only the native plugin is faked.
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -57,6 +57,15 @@ describe('on-device engines in the controller', () => {
           defaultVoice: 'anastasia',
         };
       }
+      if (cmd === 'plugin:native-tts|mlkit_voices') {
+        return {
+          voices: [
+            { name: 'en-us-x-star02', lang: 'en-US', gender: 'female' },
+            { name: 'pl-pl-x-star04', lang: 'pl-PL', gender: 'male' },
+          ],
+        };
+      }
+      if (cmd === 'plugin:native-tts|mlkit_prepare') return { ready: false };
       throw new Error(`unexpected ${cmd}`);
     });
     controller = new TTSController(android, view);
@@ -70,8 +79,9 @@ describe('on-device engines in the controller', () => {
 
   it('lists each engine for the languages it speaks', async () => {
     expect(await engines('ru')).toEqual(['cosyvoice']);
-    expect(await engines('en')).toEqual(['kokoro', 'cosyvoice']);
-    expect(await engines('pl')).toEqual([]);
+    expect(await engines('en')).toEqual(['kokoro', 'cosyvoice', 'mlkit']);
+    expect(await engines('pl')).toEqual(['mlkit']);
+    expect(await engines('zh')).toEqual([]);
   });
 
   it('is never the default, only chosen by picking one of its voices', async () => {
@@ -80,6 +90,20 @@ describe('on-device engines in the controller', () => {
     await controller.setVoice('cosyvoice:ru-RU:anastasia', 'ru-RU');
     expect(controller.ttsClient.name).toBe('cosyvoice');
     expect(controller.getVoiceId()).toBe('cosyvoice:ru-RU:anastasia');
+  });
+
+  it('reads with an ML Kit voice once it is picked', async () => {
+    await controller.setLang('pl');
+    expect(controller.ttsClient.name).not.toBe('mlkit');
+    await controller.setVoice('mlkit:pl-pl-x-star04', 'pl-PL');
+    expect(controller.ttsClient.name).toBe('mlkit');
+    expect(controller.getVoiceId()).toBe('mlkit:pl-pl-x-star04');
+  });
+
+  it('asks only the engine of the picked voice whether it can speak', async () => {
+    expect(controller.prepareVoice('some-system-voice')).toBe(true);
+    expect(await controller.prepareVoice('kokoro:af_heart')).toBe(true);
+    expect(await controller.prepareVoice('mlkit:en-us-x-star02')).toBe(false);
   });
 
   it('leaves a book in a language it does not speak to the default engine', async () => {

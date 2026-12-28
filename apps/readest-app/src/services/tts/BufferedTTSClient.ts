@@ -158,6 +158,10 @@ export class BufferedTTSClient implements TTSClient {
     return this.initialized;
   }
 
+  async prepareVoice(voiceId: string): Promise<boolean> {
+    return (await this.provider.prepareVoice?.(voiceId)) ?? true;
+  }
+
   // Lists the provider's voices again, for a list that failed to load at init.
   async refreshVoices(): Promise<TTSVoice[]> {
     this.voices = await this.provider.getAllVoices();

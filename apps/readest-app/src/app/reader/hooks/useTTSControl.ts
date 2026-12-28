@@ -1696,10 +1696,34 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     [],
   );
 
-  const handleSetVoice = (voice: string, lang: string, resume?: boolean) => {
+  // False when the voice is still to be downloaded: the one in use reads on.
+  const handleSetVoice = async (voice: string, lang: string, resume?: boolean) => {
     // Counted now: the throttle may hold the change back for up to 3 s.
-    voicePickRef.current++;
+    const pick = ++voicePickRef.current;
+    const ttsController = ttsControllerRef.current;
+    const ready = ttsController?.prepareVoice(voice) ?? true;
+    // Awaited only when there is something to wait for (see unblockSilentAudio).
+    if (ready !== true) {
+      const isReady = await ready;
+      // Stopped, or another voice picked, meanwhile.
+      if (ttsControllerRef.current !== ttsController || voicePickRef.current !== pick) return true;
+      if (!isReady) {
+        eventDispatcher.dispatch('toast', {
+          type: 'warning',
+          timeout: 8000,
+          message: _(
+            'Google is downloading this voice, which can take up to an hour. Choose it again then.',
+          ),
+        });
+        if (resume) {
+          await ttsController?.stop();
+          await ttsController?.start();
+        }
+        return false;
+      }
+    }
     applyVoice(voice, lang, resume);
+    return true;
   };
 
   const handleGetVoices = async (
