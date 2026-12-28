@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -31,6 +32,8 @@ describe('AudiobookChapterPicker', () => {
         onSelect={onSelect}
         onPreview={onPreview}
         previewingId={null}
+        realign={false}
+        onRealignChange={vi.fn()}
         onClose={vi.fn()}
       />,
     );

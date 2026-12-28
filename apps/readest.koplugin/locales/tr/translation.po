@@ -41,11 +41,14 @@ msgstr "%2 kitaptan %1 tanesi indirildi (%3 tanesi atlandı)."
 msgid "Downloaded %1 of %2."
 msgstr "%2 kitaptan %1 tanesi indirildi."
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "İndirmeleri etkinleştirmek için önce Dosya Yöneticisi'nde Ana klasörü ayarlayın."
-
 msgid "No books to download."
 msgstr "İndirilecek kitap yok."
+
+msgid "Pick a folder for downloaded books"
+msgstr "İndirilen kitaplar için bir klasör seçin"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "İndirmeleri etkinleştirmek için önce Dosya Yöneticisi'nde Ana klasörü ayarlayın."
 
 msgid "Library view"
 msgstr "Kütüphane görünümü"
@@ -95,6 +98,15 @@ msgstr "Azalan"
 msgid "Ascending"
 msgstr "Artan"
 
+msgid "Download to"
+msgstr "İndirme konumu"
+
+msgid "Download folder"
+msgstr "İndirme klasörü"
+
+msgid "Ask each time"
+msgstr "Her seferinde sor"
+
 msgid "Actions"
 msgstr "İşlemler"
 
@@ -112,9 +124,6 @@ msgstr "Kütüphaneyi yeniden tara"
 
 msgid "Download folder…"
 msgstr "İndirme klasörü…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "İndirilen kitaplar için bir klasör seçin"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "Kütüphaneyi açmak için Readest'e giriş yapın"
@@ -184,6 +193,12 @@ msgstr "Bu kitap buluttan ve cihazdan kaldırılsın mı?"
 
 msgid "Remove"
 msgstr "Kaldır"
+
+msgid "Remove from Library, Keep File"
+msgstr "Kitaplıktan kaldır, dosyayı koru"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "Bu kitap kitaplığınızdan ve buluttan kaldırılsın mı? Dosya bu cihazda kalır."
 
 msgid "Remove from Cloud Only"
 msgstr "Yalnızca buluttan kaldır"
@@ -287,14 +302,14 @@ msgstr "Açık kitap yok"
 msgid "Uploaded to Readest:"
 msgstr "Readest'e yüklendi:"
 
+msgid "Auto sync"
+msgstr "Otomatik senkronizasyon"
+
 msgid "Log in Readest Account"
 msgstr "Readest hesabına giriş yap"
 
 msgid "Log out as %1"
 msgstr "%1 olarak çıkış yap"
-
-msgid "Auto sync"
-msgstr "Otomatik senkronizasyon"
 
 msgid "Readest library"
 msgstr "Readest kütüphanesi"
@@ -349,6 +364,9 @@ msgstr "Kitap parmak izi"
 
 msgid "Identifiers"
 msgstr "Tanımlayıcılar"
+
+msgid "File Name"
+msgstr "Dosya Adı"
 
 msgid "Last Synced"
 msgstr "Son senkronizasyon"
@@ -524,17 +542,26 @@ msgstr "Giriş"
 msgid "Please enter both email and password"
 msgstr "E-posta ve parolayı girin"
 
+msgid "Sign in with a code"
+msgstr "Kodla oturum aç"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "Önce Supabase URL ve API anahtarını yapılandırın"
 
 msgid "Logging in..."
 msgstr "Giriş yapılıyor…"
 
+msgid "Login failed: %1"
+msgstr "Giriş başarısız: %1"
+
 msgid "Successfully logged in to Readest"
 msgstr "Readest'e başarıyla giriş yapıldı"
 
-msgid "Login failed: %1"
-msgstr "Giriş başarısız: %1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "QR kodunu Readest'te oturum açmış bir telefonla tarayın veya %1 adresini açıp şu kodu girin:\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "Kodun süresi doldu. Lütfen tekrar deneyin."
 
 msgid "Logged out from Readest"
 msgstr "Readest'ten çıkış yapıldı"

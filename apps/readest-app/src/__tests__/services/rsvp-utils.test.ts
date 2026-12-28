@@ -1,9 +1,12 @@
+// @vitest-environment node
 import { describe, test, expect } from 'vitest';
 import {
+  formatTimeRemaining,
   isCJK,
   containsCJK,
   isCJKPunctuation,
   isRTLText,
+  splitAtFocus,
   getSegmenterLocale,
   segmentCJKText,
   splitTextIntoWords,
@@ -11,6 +14,15 @@ import {
 } from '@/services/rsvp/utils';
 
 describe('rsvp/utils', () => {
+  test.each([
+    [594, '1m 59s'],
+    [599, '2m'],
+    [17999, '1h 0m'],
+    [35999, '2h 0m'],
+  ] as const)('formats %i words left at 300 wpm', (words, expected) => {
+    expect(formatTimeRemaining(words / 300)).toBe(expected);
+  });
+
   describe('isCJK', () => {
     test('returns true for CJK Unified Ideographs', () => {
       expect(isCJK('\u4e00')).toBe(true); // first CJK character
@@ -151,6 +163,24 @@ describe('rsvp/utils', () => {
 
     test('returns false for empty string', () => {
       expect(isRTLText('')).toBe(false);
+    });
+  });
+
+  describe('splitAtFocus', () => {
+    test('keeps a Bengali vowel sign with its consonant (#7024)', () => {
+      // মাথা: the vowel sign া must stay on ম, not start the text after it.
+      expect(splitAtFocus('মাথা', 0)).toEqual({ before: '', focus: 'মা', after: 'থা' });
+    });
+
+    test('keeps a Bengali conjunct together (#7024)', () => {
+      expect(splitAtFocus('বন্ধু', 1)).toEqual({ before: 'ব', focus: 'ন্ধু', after: '' });
+      expect(splitAtFocus('কৌশল', 1)).toEqual({ before: '', focus: 'কৌ', after: 'শল' });
+    });
+
+    test('splits Latin and CJK words one character at a time, as before', () => {
+      expect(splitAtFocus('reading', 2)).toEqual({ before: 're', focus: 'a', after: 'ding' });
+      expect(splitAtFocus('是。', 0)).toEqual({ before: '', focus: '是', after: '。' });
+      expect(splitAtFocus('', 0)).toEqual({ before: '', focus: '', after: '' });
     });
   });
 

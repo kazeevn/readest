@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { TrackerCore } from '@/services/statistics/trackerCore';
 import { DEFAULT_STATS_TRACKING_CONFIG } from '@/types/statistics';
@@ -15,7 +16,7 @@ describe('TrackerCore', () => {
   it('caps duration at maxEventSeconds', () => {
     const t = new TrackerCore(cfg);
     t.onPage(1, 10, 0);
-    const out = t.onPage(2, 10, 10_000); // way over the 120s cap
+    const out = t.onPage(2, 10, 10_000); // way over the 300s cap
     expect(out[0]!.duration).toBe(cfg.maxEventSeconds);
   });
 

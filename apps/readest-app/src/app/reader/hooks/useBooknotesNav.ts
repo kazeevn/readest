@@ -2,7 +2,7 @@ import { useCallback, useMemo } from 'react';
 import * as CFI from 'foliate-js/epubcfi.js';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useReaderStore } from '@/store/readerStore';
-import { useBookProgress } from '@/store/readerProgressStore';
+import { useBookProgressValue } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { createCfiLocationMatcher } from '@/utils/cfi';
 import { findTocItemBS } from '@/services/nav';
@@ -12,8 +12,11 @@ import { TOCItem } from '@/libs/document';
 export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
   const getView = useReaderStore((s) => s.getView);
   const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
   const {
     setSideBarVisible,
+    setSideBarBookKey,
+    setSearchBarVisible,
     getBooknotesNavState,
     setActiveBooknoteType,
     setBooknoteResults,
@@ -23,11 +26,6 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
 
   const booknotesNavState = getBooknotesNavState(bookKey);
   const { activeBooknoteType, booknoteResults, booknoteIndex } = booknotesNavState;
-
-  // Reactive: re-derives current-page boundaries when the user turns
-  // the page. Reads from readerProgressStore only.
-  const progress = useBookProgress(bookKey);
-  const currentLocation = progress?.location;
 
   // Get booknotes from config and filter by type
   const allBooknotes = useMemo(() => {
@@ -40,6 +38,14 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
     if (!booknoteResults) return [];
     return [...booknoteResults].sort((a, b) => CFI.compare(a.cfi, b.cfi));
   }, [booknoteResults]);
+
+  // Reactive: re-derives current-page boundaries when the user turns the
+  // page, while there are booknotes to find: without any, a turn re-renders
+  // nothing here.
+  const currentLocation = useBookProgressValue(
+    sortedBooknotes.length ? bookKey : null,
+    (p) => p.location,
+  );
 
   const totalResults = sortedBooknotes.length;
   const hasBooknotes = booknoteResults && totalResults > 0;
@@ -89,7 +95,7 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
       const note = sortedBooknotes[index];
       if (note) {
         setBooknoteIndex(bookKey, index);
-        getView(bookKey)?.goTo(note.cfi);
+        getView(bookKey)?.goTo(note.cfi, { focus: true, step: 'booknotes' });
       }
     },
     [bookKey, sortedBooknotes, setBooknoteIndex, getView],
@@ -108,15 +114,33 @@ export function useBooknotesNav(bookKey: string, toc: TOCItem[]) {
 
       // Navigate to first booknote
       if (sorted.length > 0) {
-        getView(bookKey)?.goTo(sorted[0]!.cfi);
+        getView(bookKey)?.goTo(sorted[0]!.cfi, { focus: true, step: 'booknotes' });
       }
     },
     [allBooknotes, bookKey, setActiveBooknoteType, setBooknoteResults, setBooknoteIndex, getView],
   );
 
   const handleShowResults = useCallback(() => {
+    const isBookmarks = activeBooknoteType === 'bookmark';
+    const viewSettings = getConfig(bookKey)?.viewSettings;
+    if (viewSettings) {
+      const sideBarTab = isBookmarks ? 'bookmarks' : 'annotations';
+      setConfig(bookKey, { viewSettings: { ...viewSettings, sideBarTab } });
+    }
+    // Search results would show in place of the bookmarks. The annotations tab
+    // has a search of its own, which narrows the list this bar pages through.
+    if (isBookmarks) setSearchBarVisible(false);
+    setSideBarBookKey(bookKey);
     setSideBarVisible(true);
-  }, [setSideBarVisible]);
+  }, [
+    bookKey,
+    activeBooknoteType,
+    getConfig,
+    setConfig,
+    setSearchBarVisible,
+    setSideBarBookKey,
+    setSideBarVisible,
+  ]);
 
   const handleClose = useCallback(() => {
     clearBooknotesNav(bookKey);

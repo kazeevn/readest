@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import type { SystemSettings } from '@/types/settings';
@@ -85,10 +86,6 @@ vi.mock('@/store/settingsStore', () => {
 
 vi.mock('@/store/bookDataStore', () => ({
   useBookDataStore: () => ({ getConfig: () => null, setConfig: vi.fn() }),
-}));
-
-vi.mock('@/store/readerStore', () => ({
-  useReaderStore: () => ({ setIsSyncing: vi.fn() }),
 }));
 
 vi.mock('@/utils/nav', () => ({ navigateToLogin: vi.fn() }));

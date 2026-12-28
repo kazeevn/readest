@@ -34,6 +34,7 @@ import Dropdown from '@/components/Dropdown';
 import Menu from '@/components/Menu';
 import MenuItem from '@/components/MenuItem';
 import { DropdownProvider } from '@/context/DropdownContext';
+import { useThemeStore } from '@/store/themeStore';
 
 const PHONE_WIDTH = 360;
 const VIEWPORT_PADDING = 16;
@@ -95,6 +96,10 @@ beforeAll(async () => {
 afterEach(async () => {
   cleanup();
   document.documentElement.classList.remove('ui-rtl');
+  useThemeStore.setState({
+    safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+    navigationBarInsets: null,
+  });
   await page.viewport(PHONE_WIDTH, 800);
 });
 
@@ -140,6 +145,20 @@ describe('Dropdown menu viewport layout', () => {
     });
 
     await expectMenuWithinViewport();
+  });
+
+  // The sidebar's book menu on a phone in landscape started under them (#9231).
+  it.each([
+    ['left', 'dropdown-end', LEFT_ANCHOR_LEFT, { left: 48, right: 0 }],
+    ['right', 'dropdown-bottom', RIGHT_ANCHOR_LEFT, { left: 0, right: 48 }],
+  ] as const)('keeps a menu clear of the navigation buttons at the %s', async (_side, placement, anchorLeft, sides) => {
+    useThemeStore.setState({ navigationBarInsets: { top: 0, bottom: 0, ...sides } });
+    renderMenu(['Book Details', 'Export Annotations'], { placement, anchorLeft });
+    await waitFor(() => {
+      const rect = openMenu().getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(sides.left + VIEWPORT_PADDING);
+      expect(rect.right).toBeLessThanOrEqual(PHONE_WIDTH - sides.right - VIEWPORT_PADDING);
+    });
   });
 
   it('preserves an explicit consumer width', async () => {
@@ -244,5 +263,20 @@ describe('Dropdown menu viewport layout', () => {
     expect(pushProgress.matches(':hover')).toBe(false);
     expect(linkBook.matches(':hover')).toBe(true);
     expect(menu.querySelectorAll('[role="menuitem"]:hover')).toHaveLength(1);
+  });
+
+  it('caps menu max-height by the top and bottom safe-area insets', async () => {
+    await page.viewport(393, 852);
+    useThemeStore.setState({ safeAreaInsets: { top: 59, right: 0, bottom: 34, left: 0 } });
+
+    const labels = Array.from({ length: 30 }, (_, i) => `Option ${i + 1}`);
+    renderMenu(labels, { anchorLeft: 8 });
+
+    await expectMenuWithinViewport();
+    const menu = openMenu();
+    const rect = menu.getBoundingClientRect();
+    // 852 - 59 - 34 - 96 = 663
+    expect(rect.height).toBeLessThanOrEqual(663 + 1);
+    expect(menu.scrollHeight).toBeGreaterThan(menu.clientHeight);
   });
 });

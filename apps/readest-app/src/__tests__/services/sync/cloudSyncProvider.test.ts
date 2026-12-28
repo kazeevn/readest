@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, test, expect, beforeEach, vi } from 'vitest';
 import type { SystemSettings } from '@/types/settings';
 
@@ -294,6 +295,34 @@ describe('icloud backend kind', () => {
     const settings = s({ icloud: { enabled: true, syncBooks: false } } as never);
     expect(applySyncBooksAutoEnable(settings)).toBe(true);
     expect(settings.icloud?.syncBooks).toBe(true);
+  });
+});
+
+describe('dropbox backend kind', () => {
+  test('getEnabledFileSyncBackends appends dropbox after icloud', () => {
+    expect(
+      getEnabledFileSyncBackends(
+        s({
+          webdav: { enabled: true },
+          icloud: { enabled: true },
+          dropbox: { enabled: true },
+        } as never),
+      ),
+    ).toEqual(['webdav', 'icloud', 'dropbox']);
+  });
+
+  test('settingsKeyForBackend maps dropbox to its own slice', () => {
+    expect(settingsKeyForBackend('dropbox')).toBe('dropbox');
+  });
+
+  test('cloudProviderDisplayName names Dropbox', () => {
+    expect(cloudProviderDisplayName('dropbox')).toBe('Dropbox');
+  });
+
+  test('applySyncBooksAutoEnable flips syncBooks on for an enabled dropbox', () => {
+    const settings = s({ dropbox: { enabled: true, syncBooks: false } } as never);
+    expect(applySyncBooksAutoEnable(settings)).toBe(true);
+    expect(settings.dropbox?.syncBooks).toBe(true);
   });
 });
 

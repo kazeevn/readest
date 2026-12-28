@@ -146,7 +146,14 @@ describe('downloadNovel', () => {
     expect(stableIdentifier(firstIdentity)).not.toBe(stableIdentifier(secondIdentity));
   });
 
-  it('keeps failed images as placeholders without remote URLs', async () => {
+  it('keeps failed images as placeholders without remote URLs', async ({ onTestFinished }) => {
+    const originalFetch = globalThis.fetch;
+    const fetchImage = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      // zip.js also fetches its embedded WASM using a data URL on first use.
+      if (String(input).startsWith('data:')) return originalFetch(input, init);
+      return Promise.reject(new Error('image unavailable'));
+    });
+    onTestFinished(() => fetchImage.mockRestore());
     const page = chapterPage(1).replace(
       '<div id="content">',
       '<div id="content"><img src="https://cdn.example.org/x.jpg"/><figure><img src="/y.png"/></figure>',
@@ -154,8 +161,19 @@ describe('downloadNovel', () => {
     const book = await downloadNovel(toc({ chapters: toc().chapters.slice(0, 5) }), TOC_URL, {
       fetchPage: makeFetchPage({ [`${BASE}/novel/7/1`]: page }),
     });
+    const imageUrls = fetchImage.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => !url.startsWith('data:'));
+    expect(imageUrls).toEqual(['https://cdn.example.org/x.jpg', `${BASE}/y.png`]);
     const files = await unzipEpub(book.file);
+    const chapter = new DOMParser().parseFromString(
+      files.get('OEBPS/chapter1.xhtml')!,
+      'text/html',
+    );
+    expect(chapter.querySelectorAll('img')).toHaveLength(2);
+    expect(chapter.querySelectorAll('img[src]')).toHaveLength(0);
     expect(files.get('OEBPS/chapter1.xhtml')).not.toContain('src="https://cdn.example.org');
+    expect(files.get('OEBPS/chapter1.xhtml')).not.toContain(`src="${BASE}/y.png`);
     expect(files.get('OEBPS/chapter1.xhtml')).not.toContain('src="/y.png');
   });
 
@@ -636,4 +654,45 @@ it('rejects a private table of contents before fetching', async () => {
     'private',
   );
   expect(fetchPage).not.toHaveBeenCalled();
+});
+
+describe('Royal Road chapters', () => {
+  const paragraphs = (label: string, count: number) =>
+    Array.from(
+      { length: count },
+      (_, i) => `<p>${label} ${i}, thank you, with enough words, commas, and text to score.</p>`,
+    ).join('');
+  const chapterPage = `<!DOCTYPE html><html><head><style>
+    .cnX1{
+        display: none;
+        speak: never;
+    }</style></head><body>
+<div class="chapter-inner chapter-content">${paragraphs('Story line', 3)}<p class="rsSw0b">The class of this paragraph contains rss.</p>
+<p>Mail <a href="/cdn-cgi/l/email-protection">the captain</a> or <a href="https://example.com/map">see the map</a>.</p><span class="cnX1"><br>Hidden notice.<br></span></div>
+<div class="portlet author-note-portlet"><div class="author-note">${paragraphs('Patron', 40)}</div></div>
+</body></html>`;
+  const extract = (host: string) =>
+    extractChapterHtml(chapterPage, 'Chapter 377', `https://${host}/fiction/1/a/chapter/377/b`)!;
+
+  it('takes the story over a longer author note next to it', () => {
+    const html = extract('www.royalroad.com');
+    expect(html).toContain('Story line 2');
+    expect(html).not.toContain('Patron');
+    expect(html).not.toContain('Hidden notice');
+  });
+
+  it('keeps the paragraphs Readability drops for their class name', () => {
+    expect(extract('www.royalroad.com')).toContain('contains rss');
+  });
+
+  it('makes relative links absolute', () => {
+    const html = extract('www.royalroad.com');
+    expect(html).toContain('href="https://www.royalroad.com/cdn-cgi/l/email-protection"');
+    expect(html).toContain('href="https://example.com/map"');
+  });
+
+  it('leaves other sites with the same class to Readability', () => {
+    expect(extract('novels.example.com')).toContain('Patron 39');
+    expect(extract('notroyalroad.com')).toContain('Patron 39');
+  });
 });

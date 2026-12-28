@@ -10,12 +10,17 @@ import { ABSServer } from './audiobookshelf';
 import type { CustomTranslator, TranslationPrompt } from './translation';
 import type { CustomTTSService } from './customTTS';
 import type { AISettings } from '@/services/ai/types';
+import type { CoverSearchEngine } from '@/services/metadata/coverSearch';
 import type { NotebookTab } from '@/store/notebookStore';
 import type { DictionarySettings, ImportedDictionary } from '@/services/dictionaries/types';
+import type { AnkiProfileSettings } from '@/services/vocabulary/types';
 
 export type ThemeType = 'light' | 'dark' | 'auto';
 export type LibraryViewModeType = 'grid' | 'list';
+/** Masonry lays grid tiles out at each cover's own height (#8264). */
+export type LibraryLayoutType = LibraryViewModeType | 'masonry';
 export const LibrarySortByType = {
+  Custom: 'custom',
   Title: 'title',
   Author: 'author',
   Updated: 'updated',
@@ -40,6 +45,16 @@ export type LibrarySortByType = (typeof LibrarySortByType)[keyof typeof LibraryS
  */
 export type LibrarySecondarySortByType = LibrarySortByType | 'none';
 
+export type LibraryMetadataSortByType = Exclude<
+  LibrarySortByType,
+  typeof LibrarySortByType.Custom | typeof LibrarySortByType.Size
+>;
+
+export interface LibrarySortCriterion {
+  by: LibraryMetadataSortByType;
+  ascending: boolean;
+}
+
 export type LibraryCoverFitType = 'crop' | 'fit';
 
 export const LibraryGroupByType = {
@@ -52,10 +67,25 @@ export const LibraryGroupByType = {
   Status: 'status',
 } as const;
 
-export type LibraryGroupByType = (typeof LibraryGroupByType)[keyof typeof LibraryGroupByType];
+/** Groups by a Calibre custom column, named by its lookup name without the `#` (#8706). */
+export type CalibreGroupByType = `calibre:${string}`;
+
+export type LibraryGroupByType =
+  | (typeof LibraryGroupByType)[keyof typeof LibraryGroupByType]
+  | CalibreGroupByType;
 
 export type KOSyncChecksumMethod = 'binary' | 'filename';
+export type KOSyncFilenameFormat = 'original' | 'author-title' | 'title-author';
 export type KOSyncStrategy = 'prompt' | 'silent' | 'send' | 'receive';
+
+/** How far along the room it has a bar lies: from 0 at the left or top to 1. */
+export interface BarPlace {
+  x: number;
+  y: number;
+}
+
+/** The drawing tools stand `upright` on a wide book and lie `flat` on a phone. */
+export type DrawingToolsPlaces = Partial<Record<'upright' | 'flat', BarPlace>>;
 
 export interface ReadSettings {
   sideBarWidth: string;
@@ -87,6 +117,8 @@ export interface ReadSettings {
   handwritingTool: InkTool;
   handwritingMarkerColor: string;
   handwritingMarkerWidth: number;
+  /** Where the drawing tools were dragged to on this device. */
+  handwritingToolsPlaces?: DrawingToolsPlaces;
 }
 
 export interface KOSyncSettings {
@@ -98,6 +130,11 @@ export interface KOSyncSettings {
   deviceId: string;
   deviceName: string;
   checksumMethod: KOSyncChecksumMethod;
+  /**
+   * The name the File Name checksum hashes for a book without a name of its
+   * own (`BookMetadata.kosyncFilename`). Unset means 'original'.
+   */
+  filenameFormat?: KOSyncFilenameFormat;
   strategy: KOSyncStrategy;
   customHeaders?: Record<string, string>;
   /**
@@ -108,6 +145,12 @@ export interface KOSyncSettings {
    * Off by default, matching KOReader.
    */
   sendMetadata?: boolean;
+  /**
+   * Accept a self-signed or mismatched TLS certificate from this server on
+   * native requests. Unset on settings saved before the option existed, which
+   * keep accepting them; see `allowsSelfSignedCert`.
+   */
+  allowSelfSignedCert?: boolean;
 }
 
 export interface BookOrbitSettings {
@@ -117,6 +160,12 @@ export interface BookOrbitSettings {
   username: string;
   userkey: string;
   password?: string;
+  /**
+   * BookOrbit 3.8+ API key for the audiobook API. When set, it is sent as the
+   * bearer instead of signing in with `password`; KOReader sync still uses
+   * `username` and `userkey`, which BookOrbit's KOReader routes require.
+   */
+  apiKey?: string;
   deviceId: string;
   deviceName: string;
   strategy: KOSyncStrategy;
@@ -125,6 +174,9 @@ export interface BookOrbitSettings {
   syncNotes: boolean;
   syncStats: boolean;
   syncBookStates: boolean;
+  syncLibrary?: boolean;
+  libraryIds?: number[];
+  lastLibrarySyncAt?: number;
   customHeaders?: Record<string, string>;
   /**
    * Manual-sync opt-out (#6029). BookOrbit records a reading log entry per
@@ -135,6 +187,30 @@ export interface BookOrbitSettings {
    * option existed keep the automatic pushes they already had.
    */
   autoSync?: boolean;
+  /**
+   * Accept a self-signed or mismatched TLS certificate from this server on
+   * native requests. Unset on settings saved before the option existed, which
+   * keep accepting them; see `allowsSelfSignedCert`.
+   */
+  allowSelfSignedCert?: boolean;
+}
+
+export interface GrimmorySettings {
+  enabled: boolean;
+  /** Base server origin, e.g. https://books.example.com (no /api path). */
+  serverUrl: string;
+  username: string;
+  /** Kept to sign in again once the server's refresh token runs out. */
+  password: string;
+  strategy: KOSyncStrategy;
+  syncProgress: boolean;
+  /** Highlights, notes and bookmarks. */
+  syncNotes: boolean;
+  syncStats: boolean;
+  syncBookStates: boolean;
+  customHeaders?: Record<string, string>;
+  /** Unset means accepted, as for the other servers; see `allowsSelfSignedCert`. */
+  allowSelfSignedCert?: boolean;
 }
 
 export interface ReadwiseSettings {
@@ -179,6 +255,38 @@ export interface PageboundSettings {
   autoSync?: boolean;
 }
 
+export interface NeoDBSettings {
+  enabled: boolean;
+  /** Origin of the NeoDB server, e.g. https://neodb.social. */
+  server: string;
+  accessToken: string;
+  /** Display only: the account the token belongs to. */
+  username: string;
+  /** The app this device registered on `server` to sign in; absent for a pasted token. */
+  client?: { clientId: string; clientSecret: string };
+  lastSyncedAt: number;
+  autoSync?: boolean;
+}
+
+export interface AniListSeriesLink {
+  mediaId: number;
+  title: string;
+  /** The chapter AniList is at, as far as this device knows; finished ones past it still have to go out. */
+  progress: number;
+}
+
+/** Device-local, links included: nothing of an AniList account goes to Readest's servers. */
+export interface AniListSettings {
+  enabled: boolean;
+  /** Lasts a year and can't be renewed; emptied once AniList refuses it. */
+  accessToken: string;
+  /** Display only: the account the token belongs to. */
+  username: string;
+  /** The manga each comic series is linked to, by the series' name. */
+  series: Record<string, AniListSeriesLink>;
+  lastSyncedAt: number;
+}
+
 export interface NotionSettings {
   enabled: boolean;
   /** Notion integration token (`secret_...`). */
@@ -192,6 +300,21 @@ export interface NotionSettings {
   lastSyncedAt: number;
   /** Append a chapter heading block before each highlight (default ON). */
   includeChapterHeading?: boolean;
+  /** Render each note through `customTemplate` instead of the built-in layout. */
+  useCustomTemplate?: boolean;
+  /** Nunjucks template rendering one note as Markdown, converted to Notion blocks. */
+  customTemplate?: string;
+}
+
+/**
+ * Writes each book's highlights into a Markdown note in an Obsidian vault
+ * folder (#7061). Per device: the folder is a local path, so this slice is
+ * not in the synced settings allowlist.
+ */
+export interface ObsidianSettings {
+  enabled: boolean;
+  /** Absolute path of the vault folder the book notes go into. */
+  folder: string;
 }
 
 /**
@@ -220,6 +343,7 @@ export interface WebDAVSettings {
   syncProgress?: boolean;
   syncNotes?: boolean;
   syncBooks?: boolean;
+  syncFonts?: boolean;
   // When true, "Sync now" re-checks every book instead of only those whose
   // local copy differs from the shared library.json index (the default
   // incremental walk). An escape hatch for drift or a first full sync.
@@ -254,6 +378,7 @@ export interface GoogleDriveSettings {
   syncProgress?: boolean;
   syncNotes?: boolean;
   syncBooks?: boolean;
+  syncFonts?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -282,6 +407,7 @@ export interface S3Settings {
   syncProgress?: boolean;
   syncNotes?: boolean;
   syncBooks?: boolean;
+  syncFonts?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -304,6 +430,29 @@ export interface OneDriveSettings {
   syncProgress?: boolean;
   syncNotes?: boolean;
   syncBooks?: boolean;
+  syncFonts?: boolean;
+  fullSync?: boolean;
+  strategy?: KOSyncStrategy;
+  deviceId?: string;
+  lastSyncedAt?: number;
+  /** See {@link WebDAVSettings.providerSelectedAt}. */
+  providerSelectedAt?: number;
+}
+
+/**
+ * Dropbox file-sync settings: an OAuth backend like {@link OneDriveSettings},
+ * storing data in the app's App Folder. The token lives in the OS keychain
+ * (native) or sessionStorage (web), never here.
+ * `deviceId`/`lastSyncedAt`/`providerSelectedAt` are device-local.
+ */
+export interface DropboxSettings {
+  enabled: boolean;
+  /** Connected account's email, shown in the settings UI. */
+  accountLabel?: string;
+  syncProgress?: boolean;
+  syncNotes?: boolean;
+  syncBooks?: boolean;
+  syncFonts?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -323,6 +472,7 @@ export interface ICloudSettings {
   syncProgress?: boolean;
   syncNotes?: boolean;
   syncBooks?: boolean;
+  syncFonts?: boolean;
   fullSync?: boolean;
   strategy?: KOSyncStrategy;
   deviceId?: string;
@@ -361,7 +511,8 @@ export interface ReadestCloudSettings {
  * User-facing sync categories. 'progress' gates the existing book-config
  * (reading progress) sync, 'note' gates annotations, 'book' gates book
  * binaries + metadata, 'dictionary' gates the imported-dictionary replica
- * sync. 'credentials' is a meta-toggle that gates the encrypted-credential
+ * sync. 'book_data' gates a book's synced data files (downloaded read-aloud
+ * audio, later translations). 'credentials' is a meta-toggle that gates the encrypted-credential
  * fields (OPDS username/password, KOSync credentials, Readwise / Hardcover
  * tokens) across whichever replica kinds carry them. Adding a new replica
  * kind extends this union.
@@ -370,6 +521,7 @@ export type SyncCategory =
   | 'book'
   | 'progress'
   | 'note'
+  | 'book_data'
   | 'dictionary'
   | 'font'
   | 'texture'
@@ -379,12 +531,14 @@ export type SyncCategory =
   | 'custom_tts'
   | 'settings'
   | 'credentials'
-  | 'stats';
+  | 'stats'
+  | 'vocabulary';
 
 export const SYNC_CATEGORIES: readonly SyncCategory[] = [
   'book',
   'progress',
   'note',
+  'book_data',
   'dictionary',
   'font',
   'texture',
@@ -394,13 +548,17 @@ export const SYNC_CATEGORIES: readonly SyncCategory[] = [
   'custom_tts',
   'settings',
   'stats',
+  'vocabulary',
   'credentials',
 ] as const;
 
 export interface KeyBinding {
-  /** `native` = media keys forwarded by the OS bridge; `dom` = keyboard/D-pad keys. */
-  source: 'native' | 'dom';
-  /** Native key name (e.g. `MediaNext`) or DOM `event.code` (e.g. `ArrowLeft`). */
+  /**
+   * `native` = media keys forwarded by the OS bridge; `dom` = keyboard/D-pad keys;
+   * `gamepad` = a Web Gamepad API button or stick direction.
+   */
+  source: 'native' | 'dom' | 'gamepad';
+  /** Native key name (e.g. `MediaNext`), DOM `event.code` (e.g. `ArrowLeft`) or gamepad input (`Button12`, `Axis1-`). */
   id: string;
   /** Human-readable label shown in settings. */
   label: string;
@@ -460,10 +618,35 @@ export interface SystemSettings {
    * {@link autoImportFolders}.
    */
   autoImportFlattenFolders?: string[];
+  /**
+   * The file formats (lower-case extensions) ticked when each of
+   * {@link autoImportFolders} was imported, keyed by the folder's path as
+   * stored there. Auto-import picks up only these formats; a folder watched
+   * before this map existed has no entry and picks up every supported book
+   * format. Device-local, and excluded from cloud settings backups alongside
+   * {@link autoImportFolders}.
+   */
+  autoImportFolderFormats?: Record<string, string[]>;
+  /**
+   * The "File size larger than" threshold (KB) chosen when each of
+   * {@link autoImportFolders} was imported, keyed by the folder's path as
+   * stored there. Auto-import skips smaller files; a folder watched before this
+   * map existed has no entry and falls back to the dialog's default threshold.
+   * Device-local, and excluded from cloud settings backups alongside
+   * {@link autoImportFolders}.
+   */
+  autoImportFolderMinSizes?: Record<string, number>;
+  /**
+   * How many of the next unread books to keep on this device, keyed by the
+   * series' name. Device-local, and excluded from cloud settings backups via
+   * `BACKUP_SETTINGS_BLACKLIST`.
+   */
+  keepOffline?: Record<string, number>;
 
   keepLogin: boolean;
   alwaysOnTop: boolean;
   openBookInNewWindow: boolean;
+  ttsNarrationSkipSeconds?: number;
   autoCheckUpdates: boolean;
   updateChannel: 'stable' | 'nightly';
   screenWakeLock: boolean;
@@ -492,8 +675,14 @@ export interface SystemSettings {
   telemetryEnabled: boolean;
   discordRichPresenceEnabled: boolean;
   bookshelves?: BookshelfState;
-  libraryViewMode: LibraryViewModeType;
+  libraryViewMode: LibraryLayoutType;
   librarySortBy: LibrarySortByType;
+  /**
+   * Custom order picked in the View menu. Kept out of `librarySortBy`, which
+   * stays a metadata sort: releases before custom order give every shelf with
+   * an unknown sort no books, so a downgrade would open on an empty library.
+   */
+  librarySortCustom?: boolean;
   librarySortAscending: boolean;
   /**
    * Whether the primary sort uses a smart default derived from `libraryGroupBy`.
@@ -506,7 +695,12 @@ export interface SystemSettings {
   libraryThenSortBy: LibrarySecondarySortByType;
   /** Sort order of the secondary ("Then by") key, independent of `librarySortAscending` (#5119). */
   libraryThenSortAscending: boolean;
+  /** Ordered list of unique metadata sort criteria (highest priority first) with per-criterion direction. */
+  librarySortOrder?: LibrarySortCriterion[];
   libraryGroupBy: LibraryGroupByType;
+  /** Whether the View menu's Group by... and Sort by... sections open expanded (#7893). */
+  libraryGroupByExpanded: boolean;
+  librarySortByExpanded: boolean;
   libraryCoverFit: LibraryCoverFitType;
   libraryAutoColumns: boolean;
   libraryColumns: number;
@@ -520,6 +714,13 @@ export interface SystemSettings {
   /** Show the recently-read carousel at the top of the library (issue #3797). */
   libraryRecentShelfEnabled: boolean;
   /**
+   * Book Details sits pinned beside the library shelf: a tap shows a book
+   * there and a double tap opens it (#7908). Ignored on a window under 840px.
+   */
+  libraryBookDetailsPinned: boolean;
+  /** Width of the pinned Book Details beside the shelf, in px. */
+  libraryBookDetailsWidth: number;
+  /**
    * Library page background texture, configured independently from the reader
    * background (issue #4743). When any of these is undefined the library
    * inherits the corresponding `globalViewSettings.background*` value, so an
@@ -532,10 +733,20 @@ export interface SystemSettings {
   libraryBackgroundOpacity?: number;
   libraryBackgroundSize?: string;
   customFonts: CustomFont[];
+  /**
+   * Absolute paths of folders whose fonts are used where they are, without
+   * copying them into Readest. Device-local, and excluded from cloud settings
+   * backups via `BACKUP_SETTINGS_BLACKLIST`.
+   */
+  fontFolders?: string[];
   customTextures: CustomTexture[];
   customDictionaries: ImportedDictionary[];
   dictionarySettings: DictionarySettings;
+  /** The card profiles Sync with Anki uses (#7849); Readest's own cards without one. */
+  ankiProfiles?: AnkiProfileSettings;
   opdsCatalogs: OPDSCatalog[];
+  /** How OPDS feeds lay out their entries: covers, or rows with whole titles (#8127). */
+  opdsViewMode: LibraryViewModeType;
   absServers: ABSServer[];
   /** User-configured translation backends; synced as `custom_translator`. */
   customTranslators?: CustomTranslator[];
@@ -545,10 +756,15 @@ export interface SystemSettings {
   customTTSServices?: CustomTTSService[];
   /** Saved sites for the "From Web Browser" import (#5775). Device-local. */
   webSources?: WebSource[];
+  /** Additional image-search engines for the cover editor. Device-local. */
+  coverSearchEngines?: CoverSearchEngine[];
   metadataSeriesCollapsed: boolean;
   metadataOthersCollapsed: boolean;
   metadataDescriptionCollapsed: boolean;
+  metadataStatsCollapsed: boolean;
   lastSyncedAtBooks: number;
+  /** Books pulled up to lastSyncedAtBooks may not all be in the library yet. */
+  booksPullUnfinished?: boolean;
   lastSyncedAtConfigs: number;
   lastSyncedAtNotes: number;
 
@@ -573,10 +789,14 @@ export interface SystemSettings {
 
   kosync: KOSyncSettings;
   bookorbit: BookOrbitSettings;
+  grimmory: GrimmorySettings;
   readwise: ReadwiseSettings;
   hardcover: HardcoverSettings;
   pagebound: PageboundSettings;
+  neodb: NeoDBSettings;
+  anilist: AniListSettings;
   notion: NotionSettings;
+  obsidian: ObsidianSettings;
   /** Optional by design — see {@link ReadestCloudSettings}. Never defaulted. */
   readestCloud?: ReadestCloudSettings;
   webdav: WebDAVSettings;
@@ -584,6 +804,7 @@ export interface SystemSettings {
   s3: S3Settings;
   onedrive: OneDriveSettings;
   icloud: ICloudSettings;
+  dropbox: DropboxSettings;
 
   aiSettings: AISettings;
   /**
@@ -593,6 +814,12 @@ export interface SystemSettings {
    * distinct identifier semantics and rotation policies.
    */
   replicaDeviceId?: string;
+  /**
+   * iOS only: copy of the device-bound keychain anchor. When it differs from
+   * the keychain, settings.json came from another device and the sync device
+   * IDs above are replaced (#7558).
+   */
+  deviceAnchor?: string;
   /**
    * Per-kind cursor for replica sync. Stores the HLC string of the last
    * pulled row per kind. Absent kinds pull from the beginning.

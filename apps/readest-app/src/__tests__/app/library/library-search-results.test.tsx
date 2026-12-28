@@ -1,8 +1,16 @@
+// @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import LibrarySearchResults from '@/app/library/components/LibrarySearchResults';
+import {
+  addLibrarySearchHistory,
+  clearLibrarySearchHistory,
+  loadLibrarySearchHistory,
+  removeLibrarySearchHistory,
+} from '@/app/library/utils/searchHistory';
 import type { LibrarySearchEvent } from '@/services/librarySearchService';
+import { useLibraryStore } from '@/store/libraryStore';
 import type { Book, LibrarySearchConfig } from '@/types/book';
 
 const { searchMock, sessionClose, resolveCfi, translate } = vi.hoisted(() => ({
@@ -32,6 +40,7 @@ afterEach(() => {
   searchMock.mockReset();
   sessionClose.mockReset();
   resolveCfi.mockReset();
+  useLibraryStore.setState({ coverThumbnails: new Map() });
 });
 
 const book: Book = {
@@ -54,6 +63,54 @@ const events = async function* (values: LibrarySearchEvent[]) {
 };
 
 describe('LibrarySearchResults', () => {
+  describe("a result's cover", () => {
+    const covered: Book = { ...book, coverHash: 'cover-v1', coverImageUrl: 'asset://full.png' };
+    const renderResult = (appService: object) => {
+      searchMock.mockReturnValue(
+        events([
+          {
+            type: 'result',
+            book: covered,
+            result: {
+              index: 0,
+              label: 'Chapter One',
+              subitems: [
+                {
+                  locator: { section: 0, start: 7, end: 13 },
+                  excerpt: { pre: 'before ', match: 'needle', post: ' after' },
+                },
+              ],
+            },
+          },
+        ]),
+      );
+      return render(
+        <LibrarySearchResults
+          appService={appService as never}
+          books={[covered]}
+          query='needle'
+          config={config}
+          onSelectResult={vi.fn()}
+        />,
+      );
+    };
+
+    it("is the library's thumbnail once one is made, not the full-size cover", async () => {
+      useLibraryStore.setState({
+        coverThumbnails: new Map([['book', { coverHash: 'cover-v1', url: 'asset://thumb.jpg' }]]),
+      });
+      const { container } = renderResult({});
+      await screen.findByText('Search Book');
+      expect(container.querySelector('img')?.getAttribute('src')).toBe('asset://thumb.jpg');
+    });
+
+    it('is never the full-size cover where covers show as thumbnails only', async () => {
+      const { container } = renderResult({ coverThumbnailsOnly: true });
+      await screen.findByText('Search Book');
+      expect(container.querySelector('img')).toBeNull();
+    });
+  });
+
   it('forwards the clicked CFI, avoids equivalent-config rescans, and closes its session', async () => {
     searchMock.mockReturnValue(
       events([
@@ -103,6 +160,66 @@ describe('LibrarySearchResults', () => {
     expect(searchMock).toHaveBeenCalledOnce();
     unmount();
     expect(sessionClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'clear',
+    'remove',
+    'remove-other',
+  ] as const)('keeps history deletion effective through scan completion: %s', async (action) => {
+    localStorage.clear();
+    const query = `pending-${action}`;
+    addLibrarySearchHistory(query);
+    addLibrarySearchHistory('other');
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    searchMock.mockImplementation(async function* () {
+      await pending;
+      yield {
+        type: 'completed',
+        searchedBooks: 1,
+        skippedBooks: 0,
+        erroredBooks: 0,
+        matchCount: 1,
+      };
+    });
+    const props = {
+      appService: {} as never,
+      books: [book],
+      query,
+      config,
+      onSelectResult: vi.fn(),
+    };
+    const { rerender } = render(<LibrarySearchResults {...props} />);
+    await waitFor(() => expect(searchMock).toHaveBeenCalledOnce());
+    if (action === 'clear') clearLibrarySearchHistory();
+    else removeLibrarySearchHistory(action === 'remove' ? query : 'other', 'text');
+    finish();
+    await screen.findByText('No results found');
+    expect(loadLibrarySearchHistory().includes(query)).toBe(action === 'remove-other');
+
+    // A later scan for the same query can intentionally save it again.
+    rerender(<LibrarySearchResults {...props} config={{ ...config, matchCase: true }} />);
+    await waitFor(() => expect(loadLibrarySearchHistory()).toContain(query));
+  });
+
+  // `alpha ALPHA` has two words, but they count as one when case is ignored.
+  it('asks for different words when Nearby Words has only one (#9804)', async () => {
+    searchMock.mockReturnValue(
+      events([{ type: 'book-error', book, error: 'x', code: 'NEARBY_NEEDS_TWO_WORDS' }]),
+    );
+    render(
+      <LibrarySearchResults
+        appService={{} as never}
+        books={[book]}
+        query='alpha ALPHA'
+        config={{ ...config, mode: 'nearby-words' }}
+        onSelectResult={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('Enter at least two different words')).toBeTruthy();
   });
 
   it('labels a capped result set as partial', async () => {

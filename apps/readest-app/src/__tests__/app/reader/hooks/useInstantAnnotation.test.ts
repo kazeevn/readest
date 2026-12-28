@@ -1,3 +1,4 @@
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { cleanup, renderHook } from '@testing-library/react';
 
@@ -7,18 +8,22 @@ import { cleanup, renderHook } from '@testing-library/react';
 // stay put so the range spans both pages.
 
 const h = vi.hoisted(() => ({
-  view: { getCFI: vi.fn(() => 'cfi'), addAnnotation: vi.fn() },
+  view: { getCFI: vi.fn((_index: number, _range: Range) => 'cfi'), addAnnotation: vi.fn() },
 }));
 
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ envConfig: {} }) }));
-vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: () => ({
-    settings: {
-      globalReadSettings: {
-        highlightStyle: 'highlight',
-        highlightStyles: { highlight: '#ffff00' },
-      },
+const settingsStore = vi.hoisted(() => {
+  const initial = () => ({
+    globalReadSettings: {
+      highlightStyle: 'highlight',
+      highlightStyles: { highlight: '#ffff00' } as Record<string, string>,
     },
+  });
+  return { initial, state: { settings: initial() } };
+});
+vi.mock('@/store/settingsStore', () => ({
+  useSettingsStore: Object.assign(() => settingsStore.state, {
+    getState: () => settingsStore.state,
   }),
 }));
 const stores = vi.hoisted(() => ({
@@ -26,15 +31,19 @@ const stores = vi.hoisted(() => ({
   updateBooknotes: vi.fn(() => ({})),
   booknotes: [] as BookNote[],
   isFixedLayout: true,
+  lang: undefined as string | undefined,
 }));
 
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({
+  ...bookDataStoreHooks(() => ({
     getConfig: () => ({ booknotes: stores.booknotes }),
-    getBookData: () => ({ isFixedLayout: stores.isFixedLayout }),
+    getBookData: () => ({
+      isFixedLayout: stores.isFixedLayout,
+      book: { primaryLanguage: stores.lang },
+    }),
     saveConfig: stores.saveConfig,
     updateBooknotes: stores.updateBooknotes,
-  }),
+  })),
 }));
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: () => ({
@@ -47,13 +56,21 @@ vi.mock('@/store/readerStore', () => ({
     getProgress: () => ({ page: 1 }),
   }),
 }));
+vi.mock('@/utils/jieba', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/jieba')>()),
+  isJiebaReady: () => true,
+}));
+vi.mock('@/utils/sel', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/sel')>();
+  return { ...actual, snapDragToWords: vi.fn(actual.snapDragToWords) };
+});
 vi.mock('@/app/reader/utils/annotatorUtil', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/app/reader/utils/annotatorUtil')>()),
   toParentViewportPoint: (_doc: Document, x: number, y: number) => ({ x, y }),
 }));
 
 import { useInstantAnnotation } from '@/app/reader/hooks/useInstantAnnotation';
-import type { TextSelection } from '@/utils/sel';
+import { snapDragToWords, type TextSelection } from '@/utils/sel';
 import type { BookNote } from '@/types/book';
 
 let p1: HTMLElement;
@@ -88,8 +105,10 @@ const pointer = (x: number, y: number) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  settingsStore.state.settings = settingsStore.initial();
   stores.booknotes = [];
   stores.isFixedLayout = true;
+  stores.lang = undefined;
   scrolled = false;
   p1 = document.createElement('p');
   p1.textContent = 'first page text here';
@@ -114,6 +133,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.replaceChildren();
   cleanup();
 });
@@ -220,6 +240,33 @@ describe('useInstantAnnotation hold-a-word engage and commit', () => {
     expect(setSelection).toHaveBeenLastCalledWith(null);
   });
 
+  // #8018: Android's Intl.Segmenter has no Chinese dictionary and splits
+  // Chinese into characters; in a Chinese book the held word is the jieba word.
+  test('a hold on Chinese in a Chinese book on Android commits the word', async () => {
+    stores.lang = 'zh';
+    vi.stubGlobal('Intl', {
+      ...Intl,
+      Segmenter: class {
+        segment(text: string) {
+          return [...text].map((segment, index) => ({ segment, index, isWordLike: true }));
+        }
+      },
+    });
+    p1.textContent = '独立思考是一种重要的能力。';
+    const zh = p1.firstChild as Text;
+    (document as unknown as { caretPositionFromPoint: unknown }).caretPositionFromPoint = () => ({
+      offsetNode: zh,
+      offset: 3, // after 思
+    });
+    const { result, captured } = setup();
+
+    result.current.handleInstantAnnotationPointerDown(document, 0, pointer(10, 10));
+    result.current.handleInstantAnnotationEngage(document, 0);
+    await result.current.handleInstantAnnotationPointerUp(document, 0, pointer(12, 11));
+
+    expect(captured.selection?.text).toBe('思考');
+  });
+
   test('engage without a resolvable word leaves the release a tap', async () => {
     const { result } = setup();
 
@@ -234,6 +281,37 @@ describe('useInstantAnnotation hold-a-word engage and commit', () => {
     );
 
     expect(handled).toBe(false);
+  });
+});
+
+// #7842: a settings edit made while the book is open (the highlight opacity in
+// the Theme panel, say) stores a new settings object, and a default color
+// picked afterwards lands on that object. An
+// instant highlight must use the current default, not the one the book was
+// opened with, and save the book against the current settings.
+describe('useInstantAnnotation reads the current settings', () => {
+  test('a default color chosen after the settings object was replaced is used', async () => {
+    settingsStore.state.settings.globalReadSettings.highlightStyles = { highlight: 'purple' };
+    const { result, rerender } = setup();
+
+    const next = {
+      ...settingsStore.state.settings,
+      globalReadSettings: {
+        ...settingsStore.state.settings.globalReadSettings,
+        highlightStyles: { highlight: 'yellow' },
+      },
+    };
+    settingsStore.state.settings = next;
+    rerender();
+
+    result.current.handleInstantAnnotationPointerDown(document, 0, pointer(10, 10));
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(60, 10));
+    expect(h.view.addAnnotation.mock.lastCall?.[0]).toMatchObject({ color: 'yellow' });
+
+    await result.current.handleInstantAnnotationPointerUp(document, 0, pointer(60, 10));
+    const saved = (stores.updateBooknotes.mock.lastCall as unknown as [string, BookNote[]])[1];
+    expect(saved[0]).toMatchObject({ color: 'yellow' });
+    expect(stores.saveConfig.mock.lastCall?.[3]).toBe(next);
   });
 });
 
@@ -350,6 +428,45 @@ describe('useInstantAnnotation drag leaving the start page', () => {
     expect(captured.selection?.range).toBe(previewed);
   });
 
+  // Over a gap in a PDF page the browser gives the caret of an unrelated spot.
+  test('a move beside a short line of a PDF page ends the highlight on that line', () => {
+    const { result, captured } = setup();
+    const box = (left: number, top: number, width: number) =>
+      ({ left, top, width, height: 12, right: left + width, bottom: top + 12 }) as DOMRect;
+    document.body.innerHTML =
+      '<div class="textLayer"><span>first line</span><span>short</span><span>right one</span><span>right two</span></div>';
+    const spans = [...document.querySelectorAll('span')];
+    const texts = spans.map((span) => span.firstChild as Text);
+    // Two lines in each of two columns
+    const leftOf = (i: number) => (i < 2 ? 50 : 220);
+    const topOf = (i: number) => 50 + (i % 2) * 20;
+    spans.forEach((span, i) => {
+      span.getBoundingClientRect = () => box(leftOf(i), topOf(i), span.textContent!.length * 10);
+    });
+    const rectOf = (range: Range) => {
+      const i = texts.indexOf(range.startContainer as Text);
+      return box(leftOf(i) + range.startOffset * 10, topOf(i), 0);
+    };
+    Range.prototype.getClientRects = function () {
+      return [rectOf(this)] as unknown as DOMRectList;
+    };
+    Range.prototype.getBoundingClientRect = function () {
+      return rectOf(this);
+    };
+    (document as unknown as { caretPositionFromPoint: unknown }).caretPositionFromPoint = () => ({
+      offsetNode: texts[0],
+      offset: 2,
+    });
+
+    result.current.handleInstantAnnotationPointerDown(document, 0, pointer(50, 56));
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(205, 76));
+    expect(captured.selection?.range?.toString()).toBe('first lineshort');
+    // Once over the other column, it stays in that one
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(290, 56));
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(205, 76));
+    expect(captured.selection?.range?.toString()).toBe('first lineshortright one');
+  });
+
   // A reflowable section is one document for every page, so a point past its
   // frame (the corner the dwell turn holds) still extends the range onto the
   // clamped text.
@@ -366,6 +483,16 @@ describe('useInstantAnnotation drag leaving the start page', () => {
 
     expect(drawn).toBe(true);
     expect(captured.selection?.range?.startContainer).toBe(t1);
+  });
+
+  test('a drag beside the text ends on the page on screen', () => {
+    // The point resolves to text of the next page there (#9750).
+    vi.mocked(snapDragToWords).mockImplementationOnce((range) => range.setEnd(t1, 5));
+    const { result, captured } = setup();
+    result.current.handleInstantAnnotationPointerDown(document, 0, pointer(10, 10));
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(60, 10));
+    expect(captured.selection?.range?.toString()).toBe('rst');
+    expect(vi.mocked(snapDragToWords).mock.lastCall?.[1]).toBe(true);
   });
 
   // A turn re-renders a PDF page's text layer, detaching the start: nothing
@@ -392,5 +519,32 @@ describe('useInstantAnnotation drag leaving the start page', () => {
     expect(h.view.getCFI).not.toHaveBeenCalled();
     expect(getAnnotationText.mock.lastCall?.[0].toString()).toBe('first page');
     expect(stores.updateBooknotes).toHaveBeenCalled();
+  });
+
+  test('a re-rendered PDF page commits the text its highlight covers', async () => {
+    const { result, getAnnotationText } = setup();
+    // The formula ends the first line, but follows the second one in the file
+    document.body.innerHTML =
+      '<div class="textLayer"><span>We want the loss</span><span>to go down</span><span>L(w)</span></div>';
+    const spans = [...document.querySelectorAll('span')];
+    const boxes = [
+      new DOMRect(50, 50, 160, 12),
+      new DOMRect(50, 70, 100, 12),
+      new DOMRect(214, 50, 40, 12),
+    ];
+    const boxOf = (el: Element | null) => boxes[spans.indexOf(el as HTMLSpanElement)]!;
+    for (const span of spans) span.getBoundingClientRect = () => boxOf(span);
+    Range.prototype.getBoundingClientRect = function () {
+      return boxOf(this.startContainer.parentElement);
+    };
+    (document as unknown as { caretPositionFromPoint: unknown }).caretPositionFromPoint = (
+      x: number,
+    ) => ({ offsetNode: spans[x < 200 ? 0 : 2]!.firstChild, offset: x < 200 ? 0 : 4 });
+
+    result.current.handleInstantAnnotationPointerDown(document, 0, pointer(51, 56));
+    result.current.handleInstantAnnotationPointerMove(document, 0, pointer(253, 56));
+    for (const span of spans) span.remove();
+    await result.current.handleInstantAnnotationPointerUp(document, 0, pointer(253, 56));
+    expect(getAnnotationText.mock.lastCall?.[0].toString()).toBe('We want the loss');
   });
 });

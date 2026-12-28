@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -5,9 +6,12 @@ import {
   getBookDataAttributes,
   getBookDocPageCount,
   getBookPageCount,
+  isLastNameFirst,
   markBookDeleted,
   parseSeriesPosition,
 } from '@/utils/book';
+import { pickFresherReadingStatus } from '@/app/library/utils/libraryUtils';
+import { buildFeedBookUrl } from '@/services/rss/feedBookUrl';
 import type { Book } from '@/types/book';
 import type { BookDoc } from '@/libs/document';
 
@@ -47,6 +51,43 @@ describe('formatSeries', () => {
     // devices; the badge must not drop the index for those books.
     expect(formatSeries('Harry Potter', '2' as unknown as number)).toBe('Harry Potter #2');
     expect(formatSeries('Harry Potter', 'abc' as unknown as number)).toBe('Harry Potter');
+  });
+});
+
+// #7863: one name written last name first, the way stores and calibre fill dc:creator.
+describe('isLastNameFirst', () => {
+  it('matches a name written last name first', () => {
+    for (const name of [
+      'Hale, Tessa',
+      'Le Guin, Ursula K.',
+      'Tolkien, J. R. R.',
+      'Doyle, Arthur Conan',
+      'García Márquez, Gabriel',
+    ]) {
+      expect(isLastNameFirst(name), name).toBe(true);
+      expect(isLastNameFirst(name, 'de'), name).toBe(true);
+    }
+  });
+
+  it('rejects two people joined by a comma', () => {
+    expect(isLastNameFirst('John Smith, Jane Doe')).toBe(false);
+    expect(isLastNameFirst('J.K. Rowling, Stephen King')).toBe(false);
+    expect(isLastNameFirst('Stephen King, J.K. Rowling')).toBe(false);
+    expect(isLastNameFirst('村上春树, 林少华')).toBe(false);
+  });
+
+  it("rejects the joins Readest writes in the book's language", () => {
+    // Malayalam, Mongolian and Maori join two authors with a bare comma.
+    expect(isLastNameFirst('ബഷീർ, തകഴി', 'ml')).toBe(false);
+    expect(isLastNameFirst('Hale, Tessa', 'mn')).toBe(false);
+    expect(isLastNameFirst('Hale, Tessa', 'mi')).toBe(false);
+    // Three authors: one comma and the language's conjunction.
+    expect(isLastNameFirst('Platon, Homer und Vergil', 'de')).toBe(false);
+    expect(isLastNameFirst('Platón, Homero y Virgilio', 'es')).toBe(false);
+    // Spanish "y" turns "e" before an i sound.
+    expect(isLastNameFirst('Platón, Homero e Isabel', 'es')).toBe(false);
+    expect(isLastNameFirst('Hale, Tessa and Plato', 'en')).toBe(false);
+    expect(isLastNameFirst('Hale, Tessa & Plato')).toBe(false);
   });
 });
 
@@ -200,6 +241,25 @@ describe('markBookDeleted', () => {
     expect(book.progress).toBeNull();
   });
 
+  it.each([
+    [true, null, 200],
+    [false, 'custom', 150],
+  ])('a feed keeps its custom cover unless purged (purge %s, #9348)', (purge, coverHash, stamp) => {
+    // The cloud merges the cover on its own clock: without a newer stamp the
+    // old cover came back once the feed was subscribed to again.
+    const url = buildFeedBookUrl('https://example.org/feed.xml');
+    const feed = makeBook({ url, coverHash: 'custom', coverUpdatedAt: 150 });
+    markBookDeleted(feed, 200, purge);
+    expect(feed.coverHash).toBe(coverHash);
+    expect(feed.coverUpdatedAt).toBe(stamp);
+  });
+
+  it('a purged book file keeps its cover, which its file brings back', () => {
+    const book = makeBook({ coverHash: 'custom', coverUpdatedAt: 150 });
+    markBookDeleted(book, 200, true);
+    expect(book.coverHash).toBe('custom');
+  });
+
   it('never lowers a future-dated updatedAt, so the tombstone still outranks the cloud row', () => {
     // A peer with a fast clock can leave `updatedAt` ahead of this device's
     // now. Lowering it would let that cloud row win the merge (ties go to the
@@ -210,11 +270,22 @@ describe('markBookDeleted', () => {
     expect(book.updatedAt).toBeGreaterThan(500);
   });
 
-  it('keeps the reading progress on a plain delete', () => {
-    const book = makeBook();
+  it('clears the reading status on a purge, ahead of any stamp a peer left', () => {
+    // Re-importing the book brings this row back, "Finished" badge included.
+    const book = makeBook({ readingStatus: 'finished', readingStatusUpdatedAt: 500 });
+    const peer = { ...book };
+    markBookDeleted(book, 200, true);
+    expect(book.readingStatus).toBeUndefined();
+    expect(pickFresherReadingStatus(peer, book).readingStatus).toBeUndefined();
+  });
+
+  it('keeps the reading progress and status on a plain delete', () => {
+    const book = makeBook({ readingStatus: 'finished', readingStatusUpdatedAt: 100 });
     markBookDeleted(book, 200, false);
     expect(book.deletedAt).toBe(200);
     expect(book.progress).toEqual([3, 10]);
+    expect(book.readingStatus).toBe('finished');
+    expect(book.readingStatusUpdatedAt).toBe(100);
   });
 });
 

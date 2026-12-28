@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import type { Book } from '@/types/book';
@@ -49,6 +50,13 @@ describe('series index badge on library grid covers (#6347)', () => {
     expect(container.querySelector('.bookitem-main')!.contains(badge)).toBe(true);
     // The breadcrumb already names the series, so the card adds no series row.
     expect(screen.queryByText('The Expanse #2')).toBeNull();
+  });
+
+  it("names a comic's printed number in the list row (#9239)", () => {
+    const series = { name: 'The Expanse', position: '12a' };
+    const metadata = { ...book.metadata!, seriesIndex: 12, belongsTo: { series } };
+    render(<BookItem {...props} book={{ ...book, format: 'CBZ', metadata }} mode='list' />);
+    expect(screen.getByText('The Expanse #12a')).toBeTruthy();
   });
 
   it('shows no badge without a series index', () => {

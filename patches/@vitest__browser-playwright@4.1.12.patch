@@ -1,0 +1,48 @@
+diff --git a/dist/index.js b/dist/index.js
+index f690b4d092a93d8a5fc5da4450eb24135a73c929..924159638e5ab1fdbf9b53384e4f59c2abe2fd71 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1056,15 +1056,19 @@ class PlaywrightBrowserProvider {
+ 			clear: async (sessionId) => {
+ 				const page = this.getPage(sessionId);
+ 				const ids = sessionIds.get(sessionId) ?? new Set();
+-				const promises = [...ids].map((id) => {
+-					const key = predicateKey(sessionId, id);
+-					const predicate = idPredicates.get(key);
+-					if (predicate) {
+-						return page.context().unroute(predicate).finally(() => idPredicates.delete(key));
+-					}
+-					return null;
+-				});
+-				await Promise.all(promises).finally(() => sessionIds.delete(sessionId));
++				for (const id of ids) {
++					idPredicates.delete(predicateKey(sessionId, id));
++				}
++				sessionIds.delete(sessionId);
++				// Readest patch: a mocked import can still be in flight when its
++				// file ends. Removing the last route turns interception off and
++				// Playwright continues that request, so the handler's later
++				// route.fulfill threw "Route is already handled!" (or its
++				// resolve() hit a closed rpc) as an unhandled rejection that
++				// aborted the run. Each session has its own context and these
++				// are its only routes, so drop them all and let Playwright
++				// ignore errors from handlers still running.
++				await page.context().unrouteAll({ behavior: "ignoreErrors" });
+ 			}
+ 		};
+ 	}
+@@ -1146,6 +1150,14 @@ class PlaywrightBrowserProvider {
+ 		}
+ 		const context = await this.createContext(sessionId, options);
+ 		const page = await context.newPage();
++		// Readest patch: Chromium acknowledges Fetch.enable before interception is
++		// live in every frame. Playwright turns it on with a file's first mock and
++		// off with the last, so an import right after could still get the real
++		// module (vitest-dev/vitest#8339, fixed in Vitest 5). One route that stays
++		// keeps it on.
++		if (this.browserName === "chromium") {
++			await page.route("**/__vitest_keep_interception__", (route) => route.fulfill({ status: 204 }));
++		}
+ 		debug?.("[%s][%s] the page is ready", sessionId, this.browserName);
+ 		await this._throwIfClosing(page);
+ 		this.pages.set(sessionId, page);

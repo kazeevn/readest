@@ -1,11 +1,14 @@
 import clsx from 'clsx';
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEnv } from '@/context/EnvContext';
 
 import { tauriHandleMinimize, tauriHandleToggleMaximize, tauriHandleClose } from '@/utils/window';
 import { isTauriAppPlatform, needsPointerWindowControls } from '@/services/environment';
 import { startPointerWindowMove } from '@/utils/windowPointerDrag';
 import { useTranslation } from '@/hooks/useTranslation';
+
+const DRAG_INPUT_THRESHOLD = 4;
 
 interface WindowButtonsProps {
   className?: string;
@@ -30,7 +33,7 @@ const WindowButton: React.FC<WindowButtonProps> = ({ onClick, label, id, childre
   <button
     id={id}
     onClick={onClick}
-    className='window-button bg-base-200/35 hover:bg-base-200 text-base-content/85 hover:text-base-content'
+    className='window-button bg-base-200/35 hover:bg-base-200 eink:bg-transparent text-base-content/85 hover:text-base-content'
     aria-label={label}
   >
     {children}
@@ -51,6 +54,7 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
   const _ = useTranslation();
   const parentRef = useRef<HTMLDivElement>(null);
   const { appService } = useEnv();
+  const [isRestorable, setIsRestorable] = useState(false);
 
   const touchState = useRef({
     lastPointerTime: 0,
@@ -67,21 +71,86 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
     );
   };
 
+  const startWindowMove = async (e: MouseEvent) => {
+    if (needsPointerWindowControls()) {
+      startPointerWindowMove(e);
+    } else {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      getCurrentWindow().startDragging();
+    }
+  };
+
+  // An unfocused title-bar search field drags the window like the bar around
+  // it; a click without movement focuses it, and once focused it selects text.
+  const handleDragInputMouseDown = (input: HTMLInputElement, e: MouseEvent) => {
+    e.preventDefault();
+    // Some Linux window managers blur and refocus the window on every press, so
+    // a blur doesn't end the press; moves are ignored until focus comes back.
+    let blurred = false;
+    const onBlur = () => {
+      blurred = true;
+    };
+    const onFocus = () => {
+      blurred = false;
+    };
+    const onMove = (move: MouseEvent) => {
+      // The release was missed (e.g. outside the window): drop the press.
+      if ((move.buttons & 1) === 0) {
+        stop();
+        return;
+      }
+      // A press made in another window can reach this one with the button down.
+      if (blurred) return;
+      const dx = Math.abs(move.screenX - e.screenX);
+      const dy = Math.abs(move.screenY - e.screenY);
+      if (dx > DRAG_INPUT_THRESHOLD || dy > DRAG_INPUT_THRESHOLD) {
+        stop();
+        startWindowMove(e);
+      }
+    };
+    const onUp = () => {
+      stop();
+      input.focus();
+    };
+    const stop = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('mousedown', stop, true);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+    };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+    // A new press means this one's release was missed (e.g. Alt+Tab mid-press).
+    window.addEventListener('mousedown', stop, true);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+  };
+
   const handleMouseDown = async (e: MouseEvent) => {
     const target = e.target as HTMLElement;
+
+    if (
+      e.buttons === 1 &&
+      target instanceof HTMLInputElement &&
+      target.classList.contains('window-drag-input') &&
+      !target.disabled &&
+      document.activeElement !== target
+    ) {
+      handleDragInputMouseDown(target, e);
+      return;
+    }
 
     if (isExcludedElement(target)) {
       return;
     }
 
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
     if (e.buttons === 1) {
       if (e.detail === 2) {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
         getCurrentWindow().toggleMaximize();
-      } else if (needsPointerWindowControls()) {
-        startPointerWindowMove(e);
       } else {
-        getCurrentWindow().startDragging();
+        startWindowMove(e);
       }
     }
   };
@@ -153,6 +222,8 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
     const headerElement = headerRef?.current;
     if (!headerElement) return;
 
+    // Lets CSS style a window-drag-input only where it really drags the window.
+    headerElement.setAttribute('data-window-drag', '');
     headerElement.addEventListener('mousedown', handleMouseDown);
     headerElement.addEventListener('pointerdown', handlePointerDown);
     headerElement.addEventListener('pointermove', handlePointerMove);
@@ -160,6 +231,7 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
     headerElement.addEventListener('pointercancel', handlePointerUp);
 
     return () => {
+      headerElement.removeAttribute('data-window-drag');
       headerElement.removeEventListener('mousedown', handleMouseDown);
       headerElement.removeEventListener('pointerdown', handlePointerDown);
       headerElement.removeEventListener('pointermove', handlePointerMove);
@@ -168,6 +240,27 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appService?.hasWindowBar, headerRef]);
+
+  // The maximize button also restores a maximized or fullscreen window, which
+  // can get there without it (a double-click on the title bar, a shortcut).
+  useEffect(() => {
+    if (!isTauriAppPlatform() || !appService?.hasWindow || !showMaximize) return;
+    const currentWindow = getCurrentWindow();
+    let disposed = false;
+    const update = async () => {
+      const [maximized, fullscreen] = await Promise.all([
+        currentWindow.isMaximized(),
+        currentWindow.isFullscreen(),
+      ]);
+      if (!disposed) setIsRestorable(maximized || fullscreen);
+    };
+    update();
+    const unlisten = currentWindow.onResized(update);
+    return () => {
+      disposed = true;
+      unlisten.then((fn) => fn());
+    };
+  }, [appService?.hasWindow, showMaximize]);
 
   const handleMinimize = async () => {
     if (onMinimize) {
@@ -202,7 +295,7 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
         className,
       )}
     >
-      {showMinimize && appService?.hasWindowBar && (
+      {showMinimize && appService?.hasWindow && (
         <WindowButton onClick={handleMinimize} label={_('Minimize')} id='titlebar-minimize'>
           <svg xmlns='http://www.w3.org/2000/svg' width='1em' height='1em' viewBox='0 0 24 24'>
             <path fill='currentColor' d='M20 14H4v-2h16' />
@@ -210,14 +303,21 @@ const WindowButtons: React.FC<WindowButtonsProps> = ({
         </WindowButton>
       )}
 
-      {showMaximize && appService?.hasWindowBar && (
+      {showMaximize && appService?.hasWindow && (
         <WindowButton
           onClick={handleMaximize}
           label={_('Maximize or Restore')}
           id='titlebar-maximize'
         >
           <svg xmlns='http://www.w3.org/2000/svg' width='1em' height='1em' viewBox='0 0 24 24'>
-            <path fill='currentColor' d='M4 4h16v16H4zm2 4v10h12V8z' />
+            <path
+              fill='currentColor'
+              d={
+                isRestorable
+                  ? 'M4 8h4V4h12v12h-4v4H4zm12 0v6h2V6h-8v2zM6 12v6h8v-6z'
+                  : 'M4 4h16v16H4zm2 4v10h12V8z'
+              }
+            />
           </svg>
         </WindowButton>
       )}

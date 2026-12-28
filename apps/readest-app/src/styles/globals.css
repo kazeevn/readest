@@ -11,6 +11,9 @@
 
 @custom-variant eink (html[data-eink='true'] &);
 @custom-variant not-eink (html:not([data-eink='true']) &);
+/* An Android e-ink launch, while native loading dots show behind the page: see
+   utils/launchReady.ts. After `eink`, to win over it. */
+@custom-variant launching (html[data-launching] &);
 /* Theme names are `${color}-light` / `${color}-dark` (see themeStore
    applyDataTheme). Tailwind's built-in `dark:` follows prefers-color-scheme,
    which does not track the in-app theme, so branch on the attribute. */
@@ -340,6 +343,79 @@
     height: 100vh !important;
   }
 
+  /* Android's navigation buttons (#9231), set by useTheme. A page is laid out
+     beside them: `contain` makes the body the box of its fixed dialogs, sheets
+     and popups too. */
+  :root[data-navigation-bar='beside']:not([data-launching]) {
+    background: var(--navigation-bar-color);
+  }
+
+  :root[data-navigation-bar='beside'] body {
+    position: fixed;
+    inset: 0 var(--navigation-bar-right) var(--navigation-bar-bottom) var(--navigation-bar-left);
+    contain: layout;
+  }
+
+  :root[data-navigation-bar='beside'] :is(.full-height, .h-screen) {
+    height: calc(100vh - var(--navigation-bar-bottom)) !important;
+  }
+
+  /* Over the reader they get a solid strip, and its dialogs and viewers stay
+     clear of it. */
+  :root[data-navigation-bar='over'] body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    border: 0 solid var(--navigation-bar-color);
+    border-width: 0 var(--navigation-bar-right) var(--navigation-bar-bottom)
+      var(--navigation-bar-left);
+    pointer-events: none;
+  }
+
+  :root[data-navigation-bar='over'] :is(.modal, .image-viewer, .table-viewer) {
+    inset: 0 var(--navigation-bar-right) var(--navigation-bar-bottom) var(--navigation-bar-left);
+    width: auto;
+    height: auto;
+  }
+
+  /* So do the side panels: the sidebar at the left, the notebook at the right,
+     swapped in an RTL UI. On a narrow screen they reach both sides. */
+  :root[data-navigation-bar='over'] :is(.sidebar-container, .notebook-container) {
+    padding-bottom: var(--navigation-bar-bottom);
+  }
+
+  :root[data-navigation-bar='over']:not([dir='rtl']) .sidebar-container,
+  :root[data-navigation-bar='over'][dir='rtl'] .notebook-container {
+    padding-left: var(--navigation-bar-left);
+  }
+
+  :root[data-navigation-bar='over']:not([dir='rtl']) .notebook-container,
+  :root[data-navigation-bar='over'][dir='rtl'] .sidebar-container {
+    padding-right: var(--navigation-bar-right);
+  }
+
+  @media (width < 640px) {
+    :root[data-navigation-bar='over'] :is(.sidebar-container, .notebook-container) {
+      padding-right: var(--navigation-bar-right);
+      padding-left: var(--navigation-bar-left);
+    }
+  }
+
+  /* What floats at the bottom of a book. Another book's toolbar can show the
+     buttons, so this follows them, not the book's own toolbar. */
+  :root[data-navigation-bar='over'] .clear-navigation-buttons {
+    margin: 0 var(--cell-navigation-bar-right, 0px) var(--cell-navigation-bar-bottom, 0px)
+      var(--cell-navigation-bar-left, 0px);
+  }
+
+  @media (width >= 640px) {
+    :root[data-navigation-bar='over'] .sm\:toast-end {
+      margin-right: var(--navigation-bar-right);
+      margin-left: var(--navigation-bar-left);
+    }
+  }
+
   foliate-view {
     display: block;
     width: 100%;
@@ -563,17 +639,6 @@
   .ui-rtl .dropdown-right::after {
     right: auto;
     left: 20px;
-  }
-
-  .ui-rtl .dropdown-end > :where(.dropdown-content) {
-    inset-inline-end: auto;
-    inset-inline-start: 0;
-  }
-
-  .ui-rtl .settings-menu,
-  .ui-rtl .view-menu {
-    inset-inline-end: auto;
-    inset-inline-start: 0;
   }
 
   .ui-rtl .dropdown-content,
@@ -892,6 +957,20 @@
     }
   }
 
+  /* On e-ink a spinner turns in steps: a still arc, turned 45° at a time and held there, so
+     every frame is a finished picture. daisyUI's turns through SMIL in its mask, which e-ink
+     can't show smoothly and Readest Lite (Blitz) draws as a still, full ring. */
+  html[data-eink='true'] .loading {
+    mask-image: url("data:image/svg+xml,%3Csvg width='24' height='24' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='12' cy='12' r='9.5' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-dasharray='42 150'/%3E%3C/svg%3E");
+    animation: eink-loading 2s steps(8) infinite;
+  }
+
+  @keyframes eink-loading {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   :where(.checkbox) {
     border-radius: var(--radius-field);
   }
@@ -1045,6 +1124,49 @@
     background-color: var(--color-base-100) !important;
   }
 
+  [data-eink='true'] .on-screen-keyboard [data-pressed] {
+    background-color: var(--color-base-content) !important;
+    color: var(--color-base-100) !important;
+  }
+
+  /* daisyUI paints the `.progress` track as `color-mix(in oklab, currentColor
+     20%, transparent)`, and the build ships `background-color: currentColor`
+     ahead of it as the fallback for engines without color-mix() (Chromium < 111;
+     the WebView 109 on our e-ink devices). The value is currentColor too, so
+     there the track and the fill read as one solid bar at any progress. Outline
+     the track instead: a 1px rule of the fill's own ink needs no translucency.
+     This negates the build's own gate, so exactly one of the two applies. */
+  @supports not (color: color-mix(in lab, red, red)) {
+    .progress {
+      border: 1px solid currentColor;
+      background-color: transparent;
+    }
+  }
+
+  /* An e-ink panel shows only a couple of frames a second, so a fill sliding
+     from one value to the next only smears. It jumps instead; the updater also
+     holds its readout back on e-ink (EINK_PROGRESS_INTERVAL_MS). Firefox draws
+     the fill as ::-moz-progress-bar; each pseudo-element needs a rule of its
+     own, since an engine drops a whole selector list holding one it lacks. */
+  [data-eink='true'] .progress::-webkit-progress-value {
+    transition: none;
+  }
+  [data-eink='true'] .progress::-moz-progress-bar {
+    transition: none;
+  }
+
+  /* An indeterminate bar sweeps a stripe along its track, which smears the
+     same way, and held still it sits at the left edge like a fill near 0%.
+     Show the bare track until the bar has a value. */
+  [data-eink='true'] .progress:indeterminate {
+    background-image: none;
+    animation: none;
+  }
+  [data-eink='true'] .progress:indeterminate::-moz-progress-bar {
+    background-image: none;
+    animation: none;
+  }
+
   /* Hide the horizontal scrollbar on the virtualized OPDS group carousels. */
   .no-scrollbar {
     scrollbar-width: none;
@@ -1072,6 +1194,11 @@
     display: none;
   }
 
+  /* an unfocused title-bar search field drags the window (WindowButtons) */
+  [data-window-drag] input.window-drag-input:not(:focus) {
+    cursor: default;
+  }
+
   [data-eink='true'] input.search-input,
   [data-eink='true'] input.search-input:focus {
     border-width: 1px !important;
@@ -1090,9 +1217,25 @@
     background-color: transparent !important;
   }
 
+  /* Master scrim switch: a capture-blocking overlay must not paint a dark
+     veil on e-ink — the panel would refresh that large dark area and ghost
+     for seconds. Keyed on the shared capture-blocking attribute plus the
+     bg-black/<alpha> scrim classes (substring match covers every opacity and
+     the responsive variants), so themed fullscreen surfaces that paint their
+     own background (RSVP's inline style, the popup panel) survive. */
+  [data-eink='true'] [data-capture-blocking-overlay='true'][class*='bg-black/'] {
+    background-color: transparent !important;
+  }
+
   [data-eink='true'] .menu-container {
     background-color: var(--color-base-100) !important;
     border: 1px solid var(--color-base-content) !important;
+  }
+
+  /* Its own rule: an engine without the in-page picker drops all of it. */
+  [data-eink='true'] .select::picker(select) {
+    border: 1px solid var(--color-base-content) !important;
+    box-shadow: none !important;
   }
 
   [data-eink='true'] hr {
@@ -1114,6 +1257,19 @@
   }
   .btn-contrast:hover {
     opacity: 0.9;
+  }
+
+  /* daisyUI's other button colors kept their fill under the ink label above, so
+     a dark theme put a pale label on yellow or red (#8698). Draw them as paper
+     with an ink rule, a step below a solid ink action beside them. `:where()`
+     keeps this at the specificity of the rule below, so `eink-contrast` or
+     `btn-outline` still makes one solid ink. A disabled one keeps its look. */
+  [data-eink='true']
+    :is(.btn-secondary, .btn-accent, .btn-info, .btn-success, .btn-warning, .btn-error):where(
+      :not(:disabled, .btn-disabled)
+    ) {
+    background-color: var(--color-base-100) !important;
+    border: 1px solid var(--color-base-content) !important;
   }
 
   [data-eink='true'] .btn-primary,
@@ -1172,11 +1328,6 @@
     color: var(--color-base-100) !important;
   }
 
-  [data-eink='true'] .annotation-notes {
-    transform-origin: top left;
-    transform: translate(-1px, -1px);
-  }
-
   [data-eink='true'] .alert {
     color: var(--color-base-content) !important;
     border: 1px solid var(--color-base-content) !important;
@@ -1192,6 +1343,25 @@
   [data-eink='true'] input[type='checkbox'].checkbox {
     border-width: 1px !important;
     border-color: var(--color-base-content) !important;
+  }
+
+  /* daisyUI switches on e-ink (#7817): an unchecked one is drawn at 50% ink and
+   * a disabled one at 30% opacity, both grey on a mono panel. Draw them in ink:
+   * a filled knob when on, a hollow knob when off, and a dashed track with a
+   * hollow knob that stays on its side when disabled, so its value still reads. */
+  [data-eink='true'] .toggle {
+    --input-color: var(--color-base-content);
+  }
+
+  [data-eink='true'] .toggle:not(:checked)::before,
+  [data-eink='true'] .toggle:disabled::before {
+    border: var(--border) solid currentColor;
+    background-color: transparent;
+  }
+
+  [data-eink='true'] .toggle:disabled {
+    opacity: 1;
+    border-style: dashed;
   }
 
   /* Dictionary popup font size (#4443).
@@ -1515,7 +1685,8 @@
 
   /* Native snapshots must not bake transient host chrome (for example Toast)
      into the page texture. The live element remains above the turn after capture. */
-  .captured-turn-filter-transient-overlays [data-capture-invalidating-overlay='true'] {
+  .captured-turn-filter-transient-overlays [data-capture-invalidating-overlay='true'],
+  .captured-turn-filter-transient-overlays #page-turn-diagnostics {
     visibility: hidden !important;
   }
 
@@ -1605,5 +1776,213 @@
   }
   [data-eink='true'] .animate-localsend-pop-in {
     animation: none;
+  }
+}
+
+/* Tailwind emits `.tabular-nums` as a chain of empty-fallback var() calls over
+   @property-registered custom properties. Chromium < 119 treats any
+   declaration containing such a var() as invalid at computed-value time
+   (fixed by "CSS Variables: Persistent guaranteed-invalid values",
+   chromestatus.com/feature/6265214410424320), so on those WebViews — our
+   e-ink fleet sits on 109/113 — the utility silently computes to `normal`
+   and the readout digits render with Inter's proportional widths, reflowing
+   the footer on every value change. This unlayered duplicate wins the
+   cascade over the layered utility on every engine and is a no-op where the
+   chain already resolves (>= 119).
+   https://drafts.csswg.org/css-variables-1/#using-variables */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Library drag and sort. The cover lifts in place, its cell becomes an empty
+   slot, neighbours part around a thin insertion line, and a group target sinks
+   while the pointer dwells on it. Neutral colours only; e-ink and reduced
+   motion keep every state but drop the movement. */
+.bookshelf-drag-item {
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+.bookshelf-drag-item > :first-child {
+  transition:
+    transform 200ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 150ms ease-out;
+}
+.bookshelf-drag-item[data-drag-source] > :first-child {
+  opacity: 0;
+}
+.bookshelf-drag-slot {
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--color-base-content) 7%, transparent);
+  animation: bookshelf-fade-in 150ms ease-out;
+}
+.bookshelf-drag-item[data-drop-intent='group-pending'] > :first-child {
+  transform: scale(0.95);
+  transition: transform 450ms linear;
+}
+.bookshelf-drag-item[data-drop-intent='group'] > :first-child {
+  transform: scale(0.9);
+}
+.bookshelf-group-target {
+  border-color: color-mix(in srgb, var(--color-base-content) 20%, transparent);
+  background: color-mix(in srgb, var(--color-base-content) 3%, transparent);
+  animation: bookshelf-fade-in 450ms linear;
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out;
+}
+[data-drop-intent='group'] .bookshelf-group-target {
+  border-color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+  background: color-mix(in srgb, var(--color-base-content) 7%, transparent);
+}
+.bookshelf-drop-marker {
+  opacity: 0.8;
+  animation: bookshelf-fade-in 150ms ease-out;
+}
+.bookshelf-drag-preview {
+  transition:
+    transform 200ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 150ms ease-out;
+}
+.bookshelf-drag-preview[data-shrink='true'] {
+  transform: scale(0.8);
+  opacity: 0.85;
+}
+.bookshelf-drag-cover {
+  animation: bookshelf-lift 200ms cubic-bezier(0.2, 0, 0, 1) forwards;
+}
+.bookshelf-parent-drop {
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.12);
+  transition:
+    background-color 150ms ease-out,
+    color 150ms ease-out;
+  animation: bookshelf-parent-reveal 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+.bookshelf-parent-name {
+  opacity: 0.6;
+}
+.bookshelf-parent-drop[data-over='true'] {
+  background: var(--color-base-content);
+  border-color: var(--color-base-content);
+  color: var(--color-base-100);
+}
+[data-dragging='true'],
+[data-dragging='true'] * {
+  cursor: grabbing !important;
+}
+@keyframes bookshelf-lift {
+  from {
+    transform: scale(1);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
+  }
+  to {
+    transform: scale(1.04);
+    box-shadow:
+      0 14px 32px rgb(0 0 0 / 0.22),
+      0 3px 8px rgb(0 0 0 / 0.12);
+  }
+}
+@keyframes bookshelf-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes bookshelf-parent-reveal {
+  from {
+    opacity: 0;
+    translate: -50% -8px;
+  }
+}
+[dir='rtl'] .bookshelf-parent-drop {
+  animation-name: bookshelf-parent-reveal-rtl;
+}
+@keyframes bookshelf-parent-reveal-rtl {
+  from {
+    opacity: 0;
+    translate: 50% -8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bookshelf-drag-item,
+  .bookshelf-drag-item > :first-child,
+  .bookshelf-drag-preview {
+    transition: none;
+    transform: none !important;
+  }
+  .bookshelf-drag-cover,
+  .bookshelf-drag-slot,
+  .bookshelf-group-target,
+  .bookshelf-drop-marker,
+  .bookshelf-parent-drop {
+    animation: none;
+  }
+  .bookshelf-drag-cover {
+    box-shadow: 0 14px 32px rgb(0 0 0 / 0.22);
+  }
+}
+[data-eink='true'] .bookshelf-drag-item,
+[data-eink='true'] .bookshelf-drag-item > :first-child,
+[data-eink='true'] .bookshelf-drag-preview {
+  transition: none;
+  transform: none !important;
+  opacity: 1;
+}
+[data-eink='true'] .bookshelf-drag-item[data-drag-source] > :first-child {
+  opacity: 0;
+}
+[data-eink='true'] .bookshelf-drag-cover {
+  animation: none;
+  box-shadow: none;
+  border: 1px solid var(--color-base-content);
+}
+[data-eink='true'] .bookshelf-drag-slot {
+  animation: none;
+  background: transparent;
+  border: 1px dashed var(--color-base-content);
+}
+[data-eink='true'] .bookshelf-drop-marker {
+  animation: none;
+  opacity: 1;
+}
+[data-eink='true'] .bookshelf-parent-drop {
+  box-shadow: none;
+  border-color: var(--color-base-content);
+}
+[data-eink='true'] .bookshelf-group-target {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--color-base-content);
+}
+[data-eink='true'] [data-drop-intent='group'] .bookshelf-group-target {
+  border-style: solid;
+  border-width: 2px;
+}
+[data-eink='true'] .bookshelf-parent-name {
+  opacity: 1;
+}
+[data-eink='true'] .bookshelf-parent-drop,
+[data-eink='true'] .bookshelf-group-target {
+  animation: none;
+  transition: none;
+}
+
+/* The native turn sheet covers the turning cell, so its webview does not repaint while it plays. */
+[data-native-turn-frozen] foliate-view {
+  visibility: hidden;
+}
+
+/* Plans FAQ: slide an answer open where the browser can animate to an `auto`
+   height. Elsewhere, with reduced motion and on e-ink, it opens at once. */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-eink='true']) .faq-item {
+    interpolate-size: allow-keywords;
+  }
+  html:not([data-eink='true']) .faq-item::details-content {
+    block-size: 0;
+    overflow-y: clip;
+    transition:
+      block-size 0.25s ease,
+      content-visibility 0.25s allow-discrete;
+  }
+  html:not([data-eink='true']) .faq-item[open]::details-content {
+    block-size: auto;
   }
 }

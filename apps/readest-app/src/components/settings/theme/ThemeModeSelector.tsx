@@ -12,12 +12,17 @@ interface ThemeModeSelectorProps {
   onThemeModeChange: (mode: ThemeMode) => void;
   /** When true, shows Ambient Mode (driven by the light sensor) as a fourth segment. */
   hasAmbientLightSensor?: boolean;
+  /** The track's fill, for a surface that is itself base-200. */
+  trackClassName?: string;
+  'data-setting-id'?: string;
 }
 
 const ThemeModeSelector: React.FC<ThemeModeSelectorProps> = ({
   themeMode,
   onThemeModeChange,
   hasAmbientLightSensor = false,
+  trackClassName = 'bg-base-200',
+  'data-setting-id': dataSettingId,
 }) => {
   const _ = useTranslation();
   const { spinDirection, shaking, toggle, toggleWithShake, deactivate } = useAtmosphereStore();
@@ -97,7 +102,7 @@ const ThemeModeSelector: React.FC<ThemeModeSelectorProps> = ({
   }
 
   return (
-    <div className='flex items-center justify-between px-4'>
+    <div className='flex items-center justify-between px-4' data-setting-id={dataSettingId}>
       <SettingLabel>{_('Theme Mode')}</SettingLabel>
       {/* Segmented control: adjacent, equally sized radio segments share
           a single track. No `gap` between them, so there is no dead space to
@@ -106,7 +111,10 @@ const ThemeModeSelector: React.FC<ThemeModeSelectorProps> = ({
       <div
         role='radiogroup'
         aria-label={_('Theme Mode')}
-        className='bg-base-200 eink-bordered inline-flex items-center rounded-full p-0.5'
+        className={clsx(
+          'eink-bordered inline-flex items-center rounded-full p-0.5',
+          trackClassName,
+        )}
       >
         {segments.map(({ mode, title, onClick, icon }) => {
           const active = themeMode === mode;

@@ -5,6 +5,7 @@ export interface RsvpWord {
   range?: Range;
   docIndex?: number;
   cfi?: string; // Canonical Fragment Identifier for precise position tracking
+  blockEnd?: boolean; // Last word of a paragraph, heading or other block
 }
 
 export interface RsvpState {
@@ -18,8 +19,12 @@ export interface RsvpState {
   splitHyphens: boolean;
   cjkCharMode: boolean;
   startDelaySeconds: number;
+  resumeDelaySeconds?: number; // Unset: resuming uses startDelaySeconds
   hasCJK: boolean;
   progress: number;
+  chunkSize: number;
+  warmup: boolean;
+  longWordDelay: boolean;
 }
 
 export interface RsvpPosition {
@@ -40,4 +45,5 @@ export interface RsvpStartChoice {
   hasSavedPosition: boolean;
   hasSelection: boolean;
   selectionText?: string;
+  selectionRange?: Range;
 }

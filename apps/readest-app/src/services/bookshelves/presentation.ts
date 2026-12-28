@@ -1,17 +1,21 @@
 import { Book, BooksGroup } from '@/types/book';
 import { BOOK_UNGROUPED_ID, BOOK_UNGROUPED_NAME } from '@/services/constants';
 import { md5Fingerprint } from '@/utils/md5';
-import { LibraryGroupByType, type SystemSettings } from '@/types/settings';
+import {
+  LibraryGroupByType,
+  LibrarySortByType,
+  type LibrarySortCriterion,
+  type SystemSettings,
+} from '@/types/settings';
 import type { BookshelfResult } from './evaluate';
 import { resolveBookshelfGroupBy } from './grouping';
+import { resolveBookshelfMetadataSort, resolveBookshelfSortOrder } from './sorting';
+import { bookshelfOrderScope, orderBookshelfItems } from './ordering';
 import {
   createBookGroups,
   createBookSorter,
   createGroupSorter,
   createWithinGroupSorter,
-  getBookSortValue,
-  getGroupSortValue,
-  compareSortValues,
   withTimeRemainingLast,
   resolveCurrentShelfBooks,
 } from '@/app/library/utils/libraryUtils';
@@ -84,12 +88,25 @@ export const presentBookshelf = (
   pageDurations?: Readonly<Record<string, number>>,
   groupId = '',
   manualGroupName?: string,
+  globalSortOrder?: LibrarySortCriterion[],
 ): (Book | BooksGroup)[] => {
   const groupBy = resolveBookshelfGroupBy(
     result.definition,
     settings.libraryGroupBy || LibraryGroupByType.Group,
   );
-  const { by, ascending, thenBy, thenAscending } = result.definition.sort;
+  const custom = result.definition.sort.by === LibrarySortByType.Custom;
+  const { by, ascending, thenBy, thenAscending } = resolveBookshelfMetadataSort(result.definition);
+  const order = resolveBookshelfSortOrder(result.definition, globalSortOrder);
+  const finish = <T extends Book | BooksGroup>(items: T[]) =>
+    custom
+      ? orderBookshelfItems(
+          items,
+          result.definition.manualOrder?.[bookshelfOrderScope(groupBy, manualGroupName || groupId)],
+          result.definition.manualOrderUpdatedAt?.[
+            bookshelfOrderScope(groupBy, manualGroupName || groupId)
+          ],
+        )
+      : items;
   const sortBy = by;
   const thenSortBy = thenBy;
   const sortOrder = ascending ? 'asc' : 'desc';
@@ -101,7 +118,6 @@ export const presentBookshelf = (
       : groupId
         ? books
         : createBookGroups(books, groupBy);
-  const sortOrderMultiplier = sortOrder === 'asc' ? 1 : -1;
 
   // Separate into ungrouped books and groups
   const ungroupedBooks = currentBookshelfItems.filter((item): item is Book => 'format' in item);
@@ -111,6 +127,7 @@ export const presentBookshelf = (
   // For series groups, series index is always ascending; sort direction applies to fallback only
   const sortAscending = sortOrder === 'asc';
   const thenSortAscending = thenSortOrder === 'asc';
+  const hasOrder = Boolean(order && order.length > 0);
   const withinGroupSorter = withTimeRemainingLast<Book>(
     sortBy,
     createWithinGroupSorter(
@@ -121,7 +138,9 @@ export const presentBookshelf = (
       thenSortBy,
       thenSortAscending,
       pageDurations,
+      order,
     ),
+    hasOrder,
   );
   groups.forEach((group) => {
     group.books.sort(withinGroupSorter);
@@ -129,8 +148,6 @@ export const presentBookshelf = (
 
   // Sort ungrouped books - use within-group sorter if we're inside a group
   // (for series, this ensures books are sorted by series index)
-  // `bookSorter` already carries both sort directions, so it is never multiplied
-  // by `sortOrderMultiplier` — that would flip the secondary key too (#5119).
   const bookSorter = createBookSorter(
     sortBy,
     uiLanguage,
@@ -138,48 +155,34 @@ export const presentBookshelf = (
     sortAscending,
     thenSortAscending,
     pageDurations,
+    order,
   );
   if (groupId && groupBy !== LibraryGroupByType.Group && groupBy !== LibraryGroupByType.None) {
     ungroupedBooks.sort(withinGroupSorter);
     // When inside a group, books are already sorted correctly — return directly
     // to avoid the merge sort below overriding the within-group sort order
-    return ungroupedBooks;
+    return finish(ungroupedBooks);
   } else {
-    ungroupedBooks.sort(withTimeRemainingLast<Book>(sortBy, bookSorter));
+    ungroupedBooks.sort(withTimeRemainingLast<Book>(sortBy, bookSorter, hasOrder));
   }
 
   // Merge groups and ungrouped books, then sort them together
   const allItems: (Book | BooksGroup)[] = [...groups, ...ungroupedBooks];
-  const groupSorter = createGroupSorter(sortBy, uiLanguage, groupBy);
-
+  const groupSorter = createGroupSorter(
+    sortBy,
+    uiLanguage,
+    groupBy,
+    sortAscending,
+    pageDurations,
+    order,
+  );
   allItems.sort(
-    withTimeRemainingLast<Book | BooksGroup>(sortBy, (a, b) => {
-      const isAGroup = 'books' in a;
-      const isBGroup = 'books' in b;
-
-      // If both are groups, use group sorter
-      if (isAGroup && isBGroup) {
-        return groupSorter(a, b) * sortOrderMultiplier;
-      }
-
-      // If both are books, use book sorter
-      if (!isAGroup && !isBGroup) {
-        return bookSorter(a, b);
-      }
-
-      // For series/author groups: compare sort values to interleave properly
-      if (isAGroup && !isBGroup) {
-        const groupValue = getGroupSortValue(a, sortBy, groupBy);
-        const bookValue = getBookSortValue(b, sortBy);
-        return compareSortValues(groupValue, bookValue, uiLanguage, sortBy) * sortOrderMultiplier;
-      } else if (!isAGroup && isBGroup) {
-        const bookValue = getBookSortValue(a, sortBy);
-        const groupValue = getGroupSortValue(b, sortBy, groupBy);
-        return compareSortValues(bookValue, groupValue, uiLanguage, sortBy) * sortOrderMultiplier;
-      }
-      return 0;
-    }),
+    withTimeRemainingLast<Book | BooksGroup>(
+      sortBy,
+      (a, b) => ('books' in a || 'books' in b ? groupSorter(a, b) : bookSorter(a, b)),
+      hasOrder,
+    ),
   );
 
-  return allItems;
+  return finish(allItems);
 };

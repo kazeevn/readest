@@ -28,7 +28,17 @@ RED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"
 
 def gh(path):
     # One page (per_page=100) covers a PR's runs, reviews and comments; gh 2.46 has no --slurp.
-    out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    # A proxy can answer a call with a 5xx or cut it ("unexpected EOF", "TLS handshake timeout"),
+    # and a pass makes several calls, so one dropped call failed the whole check. Retry all
+    # but a 4xx.
+    for attempt in range(4):
+        try:
+            out = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            out = subprocess.CompletedProcess(["gh", "api", path], 124, "", "timed out after 60 s")
+        if out.returncode == 0 or "HTTP 4" in out.stderr:
+            break
+        time.sleep(2 + 3 * attempt)
     if out.returncode != 0:
         first_line = (out.stderr.strip().splitlines() or ["no output"])[0]
         raise RuntimeError(f"gh api {path}: {first_line[:200]}")
@@ -37,6 +47,26 @@ def gh(path):
 
 def emit(line):
     print(line, flush=True)
+
+
+def current_checks(repo, head):
+    """The workflow runs and check runs on `head`, without those a newer run of
+    the same workflow replaced: editing a PR starts another PR gate run and
+    cancels the one before it."""
+    # The checks first: a run that starts in between then still shows as running.
+    checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")["check_runs"]
+    runs = gh(f"repos/{repo}/actions/runs?head_sha={head}&per_page=100")["workflow_runs"]
+    runs.sort(key=lambda w: w["run_number"])
+    # Another PR can have the same head. `pull_requests` is empty for a fork's.
+    newest = {
+        (w["workflow_id"], w["event"], (w["head_repository"] or {}).get("id"), w["head_branch"]): w["id"]
+        for w in runs
+    }
+    replaced = {w["check_suite_id"] for w in runs if w["id"] not in newest.values()}
+    return (
+        [w for w in runs if w["id"] in newest.values()],
+        [c for c in checks if c["check_suite"]["id"] not in replaced],
+    )
 
 
 def load(path, default):
@@ -73,8 +103,12 @@ def check(repo, n, me, seen):
         s.update(ids=sorted(ids), done=sorted(done), init=True)
         return False
 
-    runs = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")["check_runs"]
-    if runs and all(r["status"] == "completed" for r in runs) and f"ci:{head}" not in done:
+    workflows, runs = current_checks(repo, head)
+    # A workflow run that waits for approval, or has just started, has no check runs.
+    finished = all(r["status"] == "completed" for r in workflows + runs) and not any(
+        w["conclusion"] == "action_required" for w in workflows
+    )
+    if runs and finished and f"ci:{head}" not in done:
         done.add(f"ci:{head}")
         failing = sorted(r["name"] for r in runs if r["conclusion"] in RED)
         skipped = sorted(r["name"] for r in runs if r["conclusion"] == "skipped")

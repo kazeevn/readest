@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { RiBookmarkLine, RiBookmarkFill } from 'react-icons/ri';
 
 import { useSettingsStore } from '@/store/settingsStore';
-import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookDataStore, useBookConfig } from '@/store/bookDataStore';
+import { useBookProgressValue } from '@/store/readerProgressStore';
 import { useReaderStore } from '@/store/readerStore';
+import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useEnv } from '@/context/EnvContext';
 import { BookNote } from '@/types/book';
@@ -11,7 +13,7 @@ import { uniqueId } from '@/utils/misc';
 import Button from '@/components/Button';
 import { getCurrentPage } from '@/utils/book';
 import { eventDispatcher } from '@/utils/event';
-import { isCfiInLocation } from '@/utils/cfi';
+import { isCfiInLocation, isLocationBookmarked } from '@/utils/cfi';
 import { nextBooknoteStamp } from '@/utils/booknoteStamp';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 
@@ -23,11 +25,22 @@ const BookmarkToggler: React.FC<BookmarkTogglerProps> = ({ bookKey }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
   const { settings } = useSettingsStore();
-  const { getConfig, saveConfig, getBookData, updateBooknotes } = useBookDataStore();
-  const { getProgress, getViewState, setBookmarkRibbonVisibility } = useReaderStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
+  const getBookData = useBookDataStore((s) => s.getBookData);
+  const updateBooknotes = useBookDataStore((s) => s.updateBooknotes);
+  const getProgress = useReaderStore((s) => s.getProgress);
+  const getViewState = useReaderStore((s) => s.getViewState);
+  const setBookmarkRibbonVisibility = useReaderStore((s) => s.setBookmarkRibbonVisibility);
+  useBookViewState(bookKey);
   const [isBookmarked, setIsBookmarked] = useState(false);
-  const config = getConfig(bookKey);
-  const progress = getProgress(bookKey);
+  const config = useBookConfig(bookKey);
+  // Whether the shown page is bookmarked, worked out as the progress changes: a page turn
+  // re-renders the button only when that changes.
+  const booknotes = config?.booknotes;
+  const locationBookmarked = useBookProgressValue(bookKey, ({ location }) =>
+    location ? isLocationBookmarked(booknotes, location) : undefined,
+  );
   const iconSize18 = useResponsiveSize(18);
 
   const toggleBookmark = () => {
@@ -97,17 +110,11 @@ const BookmarkToggler: React.FC<BookmarkTogglerProps> = ({ bookKey }) => {
   }, [bookKey]);
 
   useEffect(() => {
-    const { booknotes = [] } = config || {};
-    const { location: cfi } = progress || {};
-    if (!cfi) return;
-
-    const locationBookmarked = booknotes
-      .filter((booknote) => booknote.type === 'bookmark' && !booknote.deletedAt)
-      .some((item) => isCfiInLocation(item.cfi, cfi));
+    if (locationBookmarked === undefined) return;
     setIsBookmarked(locationBookmarked);
     setBookmarkRibbonVisibility(bookKey, locationBookmarked);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, progress]);
+  }, [locationBookmarked]);
 
   return (
     <Button

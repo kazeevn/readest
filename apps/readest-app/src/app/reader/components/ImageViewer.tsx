@@ -9,6 +9,15 @@ import { Insets } from '@/types/misc';
 import { eventDispatcher } from '@/utils/event';
 import { canShareText } from '@/utils/share';
 import { dataUrlToBytes, imageExtensionFromMime } from '@/utils/image';
+import { mountDarkMonochromeFilter } from '@/utils/imageBackground';
+import {
+  isLightColor,
+  probeImageInk,
+  resolveImagePlate,
+  type ImageInk,
+  type ImageRenderStyle,
+} from '@/app/reader/utils/imageRenderStyle';
+import type { PinnedImageData } from './PinnedImage';
 import ZoomControls from './ZoomControls';
 import { ImageMenu } from './ImageContextMenu';
 
@@ -18,9 +27,17 @@ interface ImageViewerProps {
   // The image's description (its `alt` text), shown over the zoomed image when
   // the book provides one (#5232).
   caption?: string;
+  // How the book page drew this image (its `filter` and the plate it filled the
+  // transparent area with). The raw bitmap on the viewer's dimmed backdrop is
+  // not what the page shows: an ornament whose white background is transparency
+  // renders as dark ink on a dark backdrop and vanishes. The viewer copies it
+  // without Transparent Image Background's filter (#8109). Absent for images the
+  // reader does not lay out itself (a book cover, a dictionary illustration).
+  renderStyle?: ImageRenderStyle | null;
   onClose: () => void;
   onPrevious?: () => void;
   onNext?: () => void;
+  onPin?: (image: PinnedImageData) => void;
 }
 
 const MIN_SCALE = 0.5;
@@ -41,14 +58,17 @@ const MAX_COMMIT_RASTER_DIM = 4096;
 const ImageViewer: React.FC<ImageViewerProps> = ({
   src,
   caption,
+  renderStyle,
   onClose,
   onPrevious,
   onNext,
+  onPin,
   gridInsets,
 }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
   const isIPhoneDuo = useThemeStore((s) => s.isIPhoneDuo);
+  const themeCode = useThemeStore((s) => s.themeCode);
   // On Android the button saves straight to the photo gallery (the share sheet
   // can't save to a file there); elsewhere it shares where supported, else
   // exports. The affordance reflects the actual action.
@@ -117,15 +137,24 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
     setPixelPerfectScale(img.naturalWidth / (fitWidth * dpr));
   }, []);
 
+  // The page's filter, copied below, names its definition by id.
+  useEffect(() => mountDarkMonochromeFilter(document, themeCode.fg), [themeCode.fg]);
+
   // A cached image can already be decoded before the load event would fire, and
-  // rotating the device or resizing the window changes the fit size.
+  // rotating the device or resizing the window changes the fit size. So do
+  // Android's navigation buttons, which move some time after a rotation (#9231).
   useEffect(() => {
     setPixelPerfectScale(null);
     setFitSize(null);
     setRenderScale(1);
     measureFit();
     window.addEventListener('resize', measureFit);
-    return () => window.removeEventListener('resize', measureFit);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureFit) : null;
+    if (containerRef.current) observer?.observe(containerRef.current);
+    return () => {
+      window.removeEventListener('resize', measureFit);
+      observer?.disconnect();
+    };
   }, [src, measureFit]);
 
   // Commit a settled zoom into the layout size (see the `fitSize` note). The
@@ -214,7 +243,15 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     e.stopPropagation();
 
-    // Escape is handled by useKeyDownActions (also covers Android Back key).
+    // The viewer takes focus when it opens, so Escape starts here, and the
+    // line above keeps it from useKeyDownActions' window listener. Closing
+    // here also keeps Escape from a dialog underneath, such as book details
+    // under the cover viewer.
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
 
     // Arrow key navigation
     if (e.key === 'ArrowLeft' && onPrevious) {
@@ -577,7 +614,64 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
 
   const cursorStyle = scale > 1 ? (isDragging ? 'grabbing' : 'grab') : 'default';
 
+  // The plate behind the image, so its transparent areas show what the page put
+  // there instead of the viewer's dimmed backdrop — which is dark in both
+  // themes, so a transparent line drawing disappears on it either way.
+  //
+  // The page's own fill is the best answer when we have it, but it cannot be
+  // depended on: a section carries the theme it loaded under, so a drawing
+  // whose plate comes from the book's night CSS loses it as soon as the reader
+  // switches theme, and the section reloads without it. The image's own pixels
+  // do not have that problem (see `resolveImagePlate`).
+  const [ink, setInk] = useState<ImageInk | null>(null);
+  // A cleared white background lets the page show through; on the dimmed
+  // backdrop it breaks a drawing into specks (#8109). Keep the rest of the
+  // page's filter (dark-mode invert).
+  const imageFilter = renderStyle?.filter
+    ?.replace(/url\([^)]*readest-white-transparent[^)]*\)/, '')
+    .trim();
+  const pagePlate = renderStyle?.plate ?? null;
+  // A page fill is only trustworthy when it is actually paper: the reader
+  // rewrites a book's light backgrounds to the theme color in dark mode, so the
+  // page can hand over `#1e1e1e` for a drawing it is propping up with a white
+  // shadow. Read the pixels unless the fill is light on its own.
+  const pagePlateIsPaper = isLightColor(pagePlate) === true;
+  // `undefined` means there is no page to match (a book cover, a dictionary
+  // illustration); `null` means the reader could not find the image on the page.
+  const fromPage = renderStyle !== undefined;
+  useEffect(() => {
+    setInk(null);
+    if (!src || !fromPage || pagePlateIsPaper) return;
+    let cancelled = false;
+    probeImageInk(decodeURIComponent(src)).then((result) => {
+      if (!cancelled) setInk(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [src, fromPage, pagePlateIsPaper]);
+
+  const plate = resolveImagePlate({ pagePlate, filter: imageFilter, ink });
+  // Reproduce what the page painted: its filter (less the white transparency),
+  // and the plate it filled the image's transparent area with. Without them a
+  // line drawing whose white background is alpha renders as dark ink on the
+  // dimmed backdrop (see `ImageRenderStyle`).
+  const pageStyle = {
+    ...(imageFilter && imageFilter !== 'none' ? { filter: imageFilter } : {}),
+    ...(plate ? { backgroundColor: plate } : {}),
+  };
+
   if (!src) return null;
+
+  const handlePin = () => {
+    const { naturalWidth, naturalHeight } = imageRef.current!;
+    onPin?.({
+      src: decodeURIComponent(src),
+      alt: caption ?? '',
+      ratio: naturalWidth / naturalHeight || 1,
+      style: pageStyle,
+    });
+  };
 
   // Desktop right-click gets the same image menu as an image in the book.
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -597,7 +691,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
         tabIndex={-1}
         role='button'
         aria-label={_('Image viewer')}
-        className='no-context-menu fixed inset-0 z-50 flex items-center justify-center outline-hidden'
+        className='image-viewer no-context-menu fixed inset-0 z-50 flex items-center justify-center outline-hidden'
         onKeyDown={handleKeyDown}
         onWheel={handleWheel}
         onTouchMove={onTouchMove}
@@ -620,6 +714,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
             canShare={canShare}
             onClose={onClose}
             onSave={handleSaveImage}
+            onPin={onPin && handlePin}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
             onReset={handleReset}
@@ -681,6 +776,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
             onDoubleClick={onDoubleClick}
             onContextMenu={handleContextMenu}
             style={{
+              ...pageStyle,
               // Once measured, the layout size is explicit so committed zoom can
               // grow it past the container (`flexShrink` keeps the centering
               // flexbox from clamping it back to the container size).

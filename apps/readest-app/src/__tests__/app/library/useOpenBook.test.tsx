@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
 
@@ -26,6 +27,7 @@ const routing = vi.hoisted(() => ({
 const isBookAvailable = vi.hoisted(() => vi.fn(async () => false));
 const navigateToReader = vi.hoisted(() => vi.fn());
 const routerPush = vi.hoisted(() => vi.fn());
+const openReaderTab = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (text: string) => text,
@@ -37,6 +39,7 @@ vi.mock('@/hooks/useAppRouter', () => ({
 
 vi.mock('@/utils/nav', () => ({
   navigateToReader,
+  openReaderTab,
   showReaderWindow: vi.fn(),
 }));
 
@@ -148,5 +151,59 @@ describe('useOpenBook — audiobooks open in the player, not the reader', () => 
     expect(isBookAvailable).not.toHaveBeenCalled();
     expect(handleBookDownload).not.toHaveBeenCalled();
     expect(deleteIntents).toEqual([]);
+  });
+});
+
+// The shelf keeps its Opening badge up while the reader takes over, and drops it otherwise.
+describe('useOpenBook — whether this page is being left', () => {
+  it('is true when the book opens here', async () => {
+    const { result } = setup();
+    expect(await result.current.openBook(makeBook())).toBe(true);
+    expect(await result.current.openBook(makeBook({ format: 'ABS' }))).toBe(true);
+  });
+
+  it('is false when the book cannot be opened', async () => {
+    const { result } = setup(false);
+    expect(await result.current.openBook(makeBook({ uploadedAt: 1 }))).toBe(false);
+    expect(await result.current.openBook(makeBook({ filePath: '/moved/away.epub' }))).toBe(false);
+  });
+});
+
+describe('useOpenBook — in a new browser tab (#9672)', () => {
+  beforeEach(async () => {
+    // Books opened by the tests above may still be on their way to the reader.
+    await flushNavigation();
+    navigateToReader.mockClear();
+    openReaderTab.mockReset().mockReturnValue(true);
+  });
+
+  it('opens a book that is here within the click, and leaves the library where it is', async () => {
+    const { result } = setup();
+    const opened = result.current.openBook(makeBook({ downloadedAt: 1 }), undefined, {
+      newTab: true,
+    });
+    expect(openReaderTab).toHaveBeenCalledExactlyOnceWith(['h1']);
+    expect(await opened).toBe(false);
+    await flushNavigation();
+    expect(navigateToReader).not.toHaveBeenCalled();
+  });
+
+  it('downloads a book that is only in the cloud first', async () => {
+    const { result, handleBookDownload } = setup();
+    const opened = result.current.openBook(makeBook({ uploadedAt: 1 }), undefined, {
+      newTab: true,
+    });
+    expect(openReaderTab).not.toHaveBeenCalled();
+    expect(await opened).toBe(false);
+    expect(handleBookDownload).toHaveBeenCalledOnce();
+    expect(openReaderTab).toHaveBeenCalledExactlyOnceWith(['h1']);
+  });
+
+  it('opens the book here when the browser blocks the tab', async () => {
+    openReaderTab.mockReturnValue(false);
+    const { result } = setup();
+    await result.current.openBook(makeBook({ uploadedAt: 1 }), undefined, { newTab: true });
+    await flushNavigation();
+    expect(navigateToReader).toHaveBeenCalledOnce();
   });
 });

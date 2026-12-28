@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 
@@ -31,7 +33,7 @@ vi.mock('@/store/readerStore', () => ({
   ),
 }));
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({ getBookData: () => ({}) }),
+  ...bookDataStoreHooks(() => ({ getBookData: () => ({}) })),
 }));
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: Object.assign(
@@ -84,6 +86,8 @@ describe('usePagination mouse wheel direction (#6439)', () => {
     const { view, wheel } = setup();
     await wheel(100);
     expect(view.next).toHaveBeenCalledTimes(1);
+    // A wheel turn waits for the last one: a wheel sends many events
+    expect(view.next).toHaveBeenCalledWith(undefined, { discrete: false });
     expect(view.prev).not.toHaveBeenCalled();
   });
 
@@ -136,5 +140,31 @@ describe('usePagination mouse wheel on a fit-width PDF page (#6552)', () => {
     await wheel(0, 100);
     expect(view.next).not.toHaveBeenCalled();
     expect(view.prev).not.toHaveBeenCalled();
+  });
+});
+
+describe('usePagination mouse wheel on a page fitted to the height (#9246)', () => {
+  const fitHeight = (overflowX: boolean) => {
+    h.viewSettings = { scrolled: false, zoomMode: 'fit-height', zoomLevel: 100 };
+    const page = setup('pre-paginated');
+    Object.assign(page.view, { isOverflowX: () => overflowX, isOverflowY: () => false });
+    return page;
+  };
+
+  test('reverse wheel paging applies, as there is nothing to scroll up or down', async () => {
+    h.settingsState.settings = { hardwarePageTurner: undefined, reverseWheelPaging: true };
+    const { view, wheel } = fitHeight(true);
+    await wheel(100);
+    expect(view.prev).toHaveBeenCalledTimes(1);
+    expect(view.next).not.toHaveBeenCalled();
+  });
+
+  test('a horizontal wheel turns a page that fits, and pans one that does not', async () => {
+    const wide = fitHeight(true);
+    await wide.wheel(0, 100);
+    expect(wide.view.next).not.toHaveBeenCalled();
+    const fits = fitHeight(false);
+    await fits.wheel(0, 100);
+    expect(fits.view.next).toHaveBeenCalledTimes(1);
   });
 });

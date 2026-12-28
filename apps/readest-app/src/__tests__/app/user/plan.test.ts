@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import {
   getPlanDetails,
@@ -29,6 +30,27 @@ function makePlan(overrides: Partial<TestPlan> = {}): TestPlan {
 }
 
 describe('getPlanDetails', () => {
+  it.each([
+    ['free', 3],
+    ['plus', 'Unlimited'],
+    ['pro', 'Unlimited'],
+  ] as const)('lists the number of devices for the %s plan', (planCode, devices) => {
+    expect(getPlanDetails(planCode, []).limits?.['Number of Devices']).toBe(devices);
+  });
+
+  it.each([
+    ['free', 5],
+    ['plus', 50],
+    ['pro', 200],
+  ] as const)('lists the weekly AI credits for the %s plan after the translations', (planCode, credits) => {
+    const limits = getPlanDetails(planCode, []).limits!;
+    expect(limits['AI Credits (per week)']).toBe(credits);
+    const keys = Object.keys(limits);
+    expect(keys.indexOf('AI Credits (per week)')).toBe(
+      keys.indexOf('AI Translations (per day)') + 1,
+    );
+  });
+
   describe('free plan', () => {
     it('should return free plan details with no available plans', () => {
       const result = getPlanDetails('free', []);
@@ -410,6 +432,10 @@ describe('yearly billing', () => {
     it('never routes a one-time purchase through the portal', () => {
       expect(shouldUseBillingPortal('plus', 'purchase')).toBe(false);
       expect(shouldUseBillingPortal('pro', 'purchase')).toBe(false);
+    });
+
+    it('never routes a gift-only holder through the portal: they have no subscription', () => {
+      expect(shouldUseBillingPortal('plus', 'subscription', true)).toBe(false);
     });
   });
 });

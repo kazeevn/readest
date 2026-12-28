@@ -41,11 +41,14 @@ msgstr "%2 tadan %1 tasi yuklab olindi (%3 tasi oʻtkazib yuborildi)."
 msgid "Downloaded %1 of %2."
 msgstr "%2 tadan %1 tasi yuklab olindi."
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "Yuklab olishlarni yoqish uchun avval Fayl menejerida bosh sahifa jildini belgilang."
-
 msgid "No books to download."
 msgstr "Yuklab olish uchun kitob yoʻq."
+
+msgid "Pick a folder for downloaded books"
+msgstr "Yuklab olingan kitoblar uchun jildni tanlang"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "Yuklab olishlarni yoqish uchun avval Fayl menejerida bosh sahifa jildini belgilang."
 
 msgid "Library view"
 msgstr "Kutubxona koʻrinishi"
@@ -95,6 +98,15 @@ msgstr "Kamayish boʻyicha"
 msgid "Ascending"
 msgstr "Oʻsish boʻyicha"
 
+msgid "Download to"
+msgstr "Yuklab olish joyi"
+
+msgid "Download folder"
+msgstr "Yuklab olish jildi"
+
+msgid "Ask each time"
+msgstr "Har safar so‘rash"
+
 msgid "Actions"
 msgstr "Amallar"
 
@@ -112,9 +124,6 @@ msgstr "Kutubxonani qayta skanerlash"
 
 msgid "Download folder…"
 msgstr "Yuklab olish jildi…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "Yuklab olingan kitoblar uchun jildni tanlang"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "Kutubxonani ochish uchun Readest-ga kiring"
@@ -184,6 +193,12 @@ msgstr "Ushbu kitobni bulut va qurilmadan olib tashlaysizmi?"
 
 msgid "Remove"
 msgstr "Olib tashlash"
+
+msgid "Remove from Library, Keep File"
+msgstr "Kutubxonadan olib tashlash, faylni saqlash"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "Bu kitob kutubxonangiz va bulutdan olib tashlansinmi? Fayl shu qurilmada qoladi."
 
 msgid "Remove from Cloud Only"
 msgstr "Faqat bulutdan olib tashlash"
@@ -287,14 +302,14 @@ msgstr "Hech qanday kitob ochilmagan"
 msgid "Uploaded to Readest:"
 msgstr "Readest-ga yuklandi:"
 
+msgid "Auto sync"
+msgstr "Avtomatik sinxronlash"
+
 msgid "Log in Readest Account"
 msgstr "Readest hisobiga kirish"
 
 msgid "Log out as %1"
 msgstr "%1 sifatida chiqish"
-
-msgid "Auto sync"
-msgstr "Avtomatik sinxronlash"
 
 msgid "Readest library"
 msgstr "Readest kutubxonasi"
@@ -349,6 +364,9 @@ msgstr "Kitob barmoq izi"
 
 msgid "Identifiers"
 msgstr "Identifikatorlar"
+
+msgid "File Name"
+msgstr "Fayl nomi"
 
 msgid "Last Synced"
 msgstr "Oxirgi sinxronlash"
@@ -524,17 +542,26 @@ msgstr "Kirish"
 msgid "Please enter both email and password"
 msgstr "Iltimos, email va parolni kiriting"
 
+msgid "Sign in with a code"
+msgstr "Kod bilan kirish"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "Iltimos, avval Supabase URL va API kalitini sozlang"
 
 msgid "Logging in..."
 msgstr "Tizimga kirilmoqda..."
 
+msgid "Login failed: %1"
+msgstr "Kirish muvaffaqiyatsiz tugadi: %1"
+
 msgid "Successfully logged in to Readest"
 msgstr "Readest-ga muvaffaqiyatli kirildi"
 
-msgid "Login failed: %1"
-msgstr "Kirish muvaffaqiyatsiz tugadi: %1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "QR kodni Readest’ga kirgan telefon bilan skanerlang yoki %1 ni ochib, ushbu kodni kiriting:\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "Kod muddati tugadi. Qaytadan urinib ko‘ring."
 
 msgid "Logged out from Readest"
 msgstr "Readest-dan chiqildi"

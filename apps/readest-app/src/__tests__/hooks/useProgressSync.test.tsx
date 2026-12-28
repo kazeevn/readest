@@ -1,5 +1,9 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
+import * as CFI from 'foliate-js/epubcfi.js';
+import { buildFeedBookUrl } from '@/services/rss/feedBookUrl';
+import { slotForArticleId } from '@/services/rss/feedManifest';
 
 const h = vi.hoisted(() => {
   // Zustand-like store mock. Supports both destructure form `store()`
@@ -17,6 +21,7 @@ const h = vi.hoisted(() => {
 
   const book = {
     hash: 'h1',
+    url: '',
     format: 'PDF',
     metaHash: 'm1',
     updatedAt: 2000,
@@ -26,11 +31,14 @@ const h = vi.hoisted(() => {
     progress: [5, 100] as [number, number],
     location: 'cfi-loc',
     updatedAt: 1000,
+    booknotes: undefined as { cfi: string }[] | undefined,
   };
   const libraryBook = { hash: 'h1', updatedAt: 2000, progress: [5, 100] as [number, number] };
 
   return {
     makeStore,
+    showFeedUpdate: vi.fn(async () => true),
+    awaitsFeedUpdate: vi.fn(() => false),
     book,
     config,
     libraryBook,
@@ -38,6 +46,7 @@ const h = vi.hoisted(() => {
     syncConfigsMock: vi.fn(async () => {}),
     syncBooksMock: vi.fn(async () => {}),
     saveConfigMock: vi.fn(async () => {}),
+    setConfigMock: vi.fn(),
     setViewSettingsMock: vi.fn(),
     recreateViewerMock: vi.fn(),
     cfiCompareMock: vi.fn((_a: string, _b: string) => 0),
@@ -53,12 +62,22 @@ const h = vi.hoisted(() => {
       viewSettings: { proofreadRules: [] } as {
         proofreadRules: unknown[];
         referencePageCount?: number;
+        userStylesheet?: string;
+        userUIStylesheet?: string;
+        userStylesheetsUpdatedAt?: number;
+        ttsRoles?: object;
       } | null,
       bookDoc: {} as unknown,
     },
-    eventListeners: new Map<string, Set<(e: CustomEvent) => void>>(),
+    globalViewSettings: { userStylesheet: '', userUIStylesheet: '' },
+    eventListeners: new Map<string, Set<(e: CustomEvent) => void | Promise<void>>>(),
   };
 });
+
+vi.mock('@/app/reader/utils/feedUpdate', () => ({
+  showFeedUpdate: h.showFeedUpdate,
+  awaitsFeedUpdate: h.awaitsFeedUpdate,
+}));
 
 vi.mock('@/context/AuthContext', () => ({
   useAuth: () => ({ user: h.user }),
@@ -83,7 +102,7 @@ vi.mock('@/context/EnvContext', () => ({
 vi.mock('@/store/bookDataStore', () => ({
   useBookDataStore: h.makeStore({
     getConfig: () => h.config,
-    setConfig: vi.fn(),
+    setConfig: h.setConfigMock,
     saveConfig: h.saveConfigMock,
     getBookData: () => ({ book: h.book, bookDoc: h.state.bookDoc }),
   }),
@@ -109,18 +128,23 @@ vi.mock('@/store/readerProgressStore', () => ({
 }));
 
 vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: h.makeStore({ settings: { globalViewSettings: {} } }),
+  useSettingsStore: h.makeStore({ settings: { globalViewSettings: h.globalViewSettings } }),
 }));
 
 vi.mock('@/store/libraryStore', () => ({
-  useLibraryStore: h.makeStore({ library: [h.libraryBook] }),
+  useLibraryStore: h.makeStore({
+    library: [h.libraryBook],
+    getBookByHash: vi.fn((hash: string) =>
+      hash === h.libraryBook.hash ? h.libraryBook : undefined,
+    ),
+  }),
 }));
 
 vi.mock('@/utils/serializer', () => ({
-  serializeConfig: () =>
+  serializeConfig: (config: { location?: string }) =>
     JSON.stringify({
       progress: [5, 100],
-      location: 'cfi-loc',
+      location: config.location,
       audiobook: {
         version: 1,
         files: [{ path: 'h1/audiobook/private.m4b' }],
@@ -150,17 +174,19 @@ vi.mock('@/utils/event', () => ({
     off: (name: string, fn: (e: CustomEvent) => void) => {
       h.eventListeners.get(name)?.delete(fn);
     },
-    dispatch: (name: string, detail: unknown) => {
+    // Awaits each listener in turn, like the real eventDispatcher.dispatch.
+    dispatch: async (name: string, detail: unknown) => {
       const listeners = h.eventListeners.get(name);
       if (!listeners) return;
       const event = new CustomEvent(name, { detail });
-      for (const fn of [...listeners]) fn(event);
+      for (const fn of [...listeners]) await fn(event);
     },
   },
 }));
 
 import { useProgressSync } from '@/app/reader/hooks/useProgressSync';
 import { SYNC_PROGRESS_INTERVAL_SEC } from '@/services/constants';
+import { getXPointerFromCFI } from '@/utils/xcfi';
 
 const flushAutoSync = async () => {
   await act(async () => {
@@ -174,6 +200,7 @@ beforeEach(() => {
   h.syncConfigsMock.mockClear();
   h.syncBooksMock.mockClear();
   h.saveConfigMock.mockClear();
+  h.setConfigMock.mockClear();
   h.setViewSettingsMock.mockClear();
   h.recreateViewerMock.mockClear();
   h.view.goTo.mockClear();
@@ -183,10 +210,18 @@ beforeEach(() => {
   h.getCFIFromXPointerMock.mockReset();
   h.getCFIFromXPointerMock.mockResolvedValue('');
   h.book.format = 'PDF';
+  h.book.url = '';
+  h.config.location = 'cfi-loc';
+  h.config.updatedAt = 1000;
+  h.config.booknotes = undefined;
+  h.showFeedUpdate.mockReset().mockResolvedValue(true);
+  h.awaitsFeedUpdate.mockReset().mockReturnValue(false);
   h.state.syncedConfigs = [];
   h.state.progress = { location: 'cfi-loc' };
   h.state.viewSettings = { proofreadRules: [] };
   h.state.bookDoc = {};
+  h.globalViewSettings.userStylesheet = '';
+  h.globalViewSettings.userUIStylesheet = '';
   h.eventListeners.clear();
 });
 
@@ -210,6 +245,61 @@ const pullCallCount = () =>
   h.syncConfigsMock.mock.calls.filter((c) => (c as unknown[])[3] === 'pull').length;
 const pushCallCount = () =>
   h.syncConfigsMock.mock.calls.filter((c) => (c as unknown[])[3] === 'push').length;
+
+describe('feed progress', () => {
+  // Monday comes first in the feed book but has a larger CFI slot than Tuesday.
+  const article = (guid: string) => {
+    const slot = slotForArticleId(guid);
+    return { id: String(slot), cfi: CFI.fake.fromIndex(slot) };
+  };
+  const monday = article('monday');
+  const tuesday = article('tuesday');
+
+  beforeEach(() => {
+    h.book.url = buildFeedBookUrl('https://example.org/feed.xml');
+    h.book.format = 'EPUB';
+    h.state.bookDoc = { sections: [monday, tuesday] };
+    h.cfiCompareMock.mockImplementation(CFI.compare);
+  });
+
+  test('follows the next article when a newer cloud position arrives', async () => {
+    h.config.location = monday.cfi;
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: monday.cfi, updatedAt: 1500 }];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: tuesday.cfi, updatedAt: 2000 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  test('follows an article on this device after one that is missing here', async () => {
+    h.config.location = monday.cfi;
+    h.state.syncedConfigs = [
+      { bookHash: 'h1', location: article('wednesday').cfi, updatedAt: 1500 },
+    ];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: tuesday.cfi, updatedAt: 2000 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  test.each([
+    ['an earlier article', monday.cfi],
+    ['an article missing from this device', article('wednesday').cfi],
+  ])('does not jump to %s on open', async (_, location) => {
+    h.config.location = tuesday.cfi;
+    h.state.syncedConfigs = [{ bookHash: 'h1', location, updatedAt: 2000 }];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+});
 
 describe('useProgressSync', () => {
   test('auto-sync push only hits the configs lane; the server piggybacks books.progress', async () => {
@@ -572,6 +662,244 @@ describe('useProgressSync', () => {
     expect(h.saveConfigMock).not.toHaveBeenCalled();
   });
 
+  // Issue #8245: custom CSS set with "Apply to This Book" stayed on one device,
+  // although CSS applied to all books syncs. The book's CSS moves on its own
+  // clock, stamped when the user applies it, because the config's updatedAt
+  // moves with every page turn.
+  test('adopts a book’s custom CSS a peer applied later', async () => {
+    h.state.viewSettings = {
+      proofreadRules: [],
+      userStylesheet: '',
+      userUIStylesheet: '',
+      userStylesheetsUpdatedAt: 100,
+    };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        metaHash: 'm1',
+        // Older than the local config: this device read on after the peer
+        // changed the CSS, and must still receive it.
+        updatedAt: 500,
+        viewSettings: {
+          userStylesheet: 'img { display: none; }',
+          userUIStylesheet: '.footer { opacity: 0; }',
+          userStylesheetsUpdatedAt: 200,
+        },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.setViewSettingsMock).toHaveBeenCalledTimes(1);
+    expect(h.setViewSettingsMock.mock.calls[0]![1]).toMatchObject({
+      userStylesheet: 'img { display: none; }',
+      userUIStylesheet: '.footer { opacity: 0; }',
+      userStylesheetsUpdatedAt: 200,
+    });
+    expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+    expect(h.recreateViewerMock).not.toHaveBeenCalled();
+  });
+
+  test('a book CSS a peer removed falls back to the global CSS here', async () => {
+    // serializeConfig drops a value equal to the global one, so a removed
+    // per-book override arrives as a clock with no stylesheet.
+    h.globalViewSettings.userStylesheet = 'p { margin: 0; }';
+    h.state.viewSettings = {
+      proofreadRules: [],
+      userStylesheet: 'img { display: none; }',
+      userUIStylesheet: '',
+      userStylesheetsUpdatedAt: 100,
+    };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        metaHash: 'm1',
+        updatedAt: 5000,
+        viewSettings: { userStylesheetsUpdatedAt: 200 },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.setViewSettingsMock).toHaveBeenCalledTimes(1);
+    expect(h.setViewSettingsMock.mock.calls[0]![1]).toMatchObject({
+      userStylesheet: 'p { margin: 0; }',
+      userUIStylesheet: '',
+      userStylesheetsUpdatedAt: 200,
+    });
+  });
+
+  test('keeps the local book CSS when the peer’s is older', async () => {
+    h.state.viewSettings = {
+      proofreadRules: [],
+      userStylesheet: 'img { display: none; }',
+      userStylesheetsUpdatedAt: 300,
+    };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        metaHash: 'm1',
+        updatedAt: 5000,
+        viewSettings: { userStylesheet: 'p {}', userStylesheetsUpdatedAt: 200 },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.setViewSettingsMock).not.toHaveBeenCalled();
+    expect(h.saveConfigMock).not.toHaveBeenCalled();
+  });
+
+  test('a peer that never stamped its book CSS has no say over the local one', async () => {
+    // A client from before #8245 uploads its per-book CSS with no clock.
+    h.state.viewSettings = { proofreadRules: [], userStylesheet: 'img { display: none; }' };
+    h.state.syncedConfigs = [
+      { bookHash: 'h1', metaHash: 'm1', updatedAt: 5000, viewSettings: { userStylesheet: 'p {}' } },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.setViewSettingsMock).not.toHaveBeenCalled();
+  });
+
+  test('pushes the config when the book’s CSS is applied, without a page turn', async () => {
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    const pushesBefore = pushCallCount();
+
+    h.state.viewSettings = {
+      proofreadRules: [],
+      userStylesheet: 'img { display: none; }',
+      userStylesheetsUpdatedAt: 300,
+    };
+    rerender();
+    await flushAutoSync();
+
+    expect(pushCallCount()).toBe(pushesBefore + 1);
+  });
+
+  // A book's Read Aloud characters move on their own clock too: whoever set them
+  // up on one device doesn't want to do it again on the next.
+  const tom = { id: 't', name: 'Tom', aliases: [], voices: { en: 'guy' } };
+  const pullRoles = async (local: object | undefined, remote: object | undefined) => {
+    h.state.viewSettings = { proofreadRules: [], ...(local && { ttsRoles: local }) };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        metaHash: 'm1',
+        // This device read on after the peer changed them.
+        updatedAt: 500,
+        viewSettings: remote && { ttsRoles: remote },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+  };
+
+  test('takes the characters a peer set up later, a removal included', async () => {
+    const roles = { enabled: true, characters: [tom], updatedAt: 200 };
+    await pullRoles(undefined, roles);
+    expect(h.setViewSettingsMock).toHaveBeenCalledTimes(1);
+    expect(h.setViewSettingsMock.mock.calls[0]![1]).toMatchObject({ ttsRoles: roles });
+    expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+
+    const none = { enabled: false, characters: [], updatedAt: 300 };
+    await pullRoles(roles, none);
+    expect(h.setViewSettingsMock.mock.calls[1]![1]).toMatchObject({ ttsRoles: none });
+    expect(h.recreateViewerMock).not.toHaveBeenCalled();
+  });
+
+  test('saves what the store made of them: a second pane’s look isn’t the book’s', async () => {
+    const before = h.config;
+    h.config = { ...before, viewSettings: { defaultFontSize: 16 } } as typeof h.config;
+    h.state.viewSettings = { proofreadRules: [], defaultFontSize: 30 } as never;
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        updatedAt: 500,
+        viewSettings: { ttsRoles: { enabled: true, characters: [tom], updatedAt: 200 } },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view2'));
+    await advance(0);
+    const saved = (h.saveConfigMock.mock.calls as unknown[][])[0]![2];
+    expect(saved).toMatchObject({ viewSettings: { defaultFontSize: 16 } });
+    h.config = before;
+  });
+
+  test('saves them on the config as it is by then', async () => {
+    // A note can be saved while the pulled position is converted.
+    const before = h.config;
+    h.getCFIFromXPointerMock.mockImplementationOnce(async () => {
+      h.config = { ...before, booknotes: ['new'] } as unknown as typeof h.config;
+      return 'cfi-loc';
+    });
+    h.state.viewSettings = { proofreadRules: [] };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        updatedAt: 500,
+        xpointer: '/body/p',
+        viewSettings: { ttsRoles: { enabled: true, characters: [tom], updatedAt: 200 } },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+    expect((h.saveConfigMock.mock.calls as unknown[][])[0]![2]).toMatchObject({
+      booknotes: ['new'],
+    });
+    h.config = before;
+  });
+
+  test('keeps its characters over an older set, and over a peer that has none', async () => {
+    const roles = { enabled: true, characters: [tom], updatedAt: 300 };
+    await pullRoles(roles, { enabled: false, characters: [], updatedAt: 200 });
+    await pullRoles(roles, undefined);
+    expect(h.setViewSettingsMock).not.toHaveBeenCalled();
+    expect(h.saveConfigMock).not.toHaveBeenCalled();
+  });
+
+  test('pushes the config when the characters change, without a page turn', async () => {
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    const pushesBefore = pushCallCount();
+    h.state.viewSettings = {
+      proofreadRules: [],
+      ttsRoles: { enabled: true, characters: [tom], updatedAt: 300 },
+    };
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(pushesBefore + 1);
+  });
+
+  test('adds the read-aloud packs a peer recorded, without bumping updatedAt', async () => {
+    // Recording audio must never move reading progress: the packs merge as a
+    // union into the local config, with no save that would bump updatedAt.
+    h.cfiCompareMock.mockReturnValue(0);
+    h.state.viewSettings = { proofreadRules: [] };
+    const updatedAt = h.config.updatedAt;
+    const config = h.config as typeof h.config & { ttsPacks?: Record<string, string[]> };
+    config.ttsPacks = { webdav: ['1-a.mp3'] };
+    h.state.syncedConfigs = [
+      {
+        bookHash: 'h1',
+        metaHash: 'm1',
+        updatedAt: 1,
+        ttsPacks: { webdav: ['2-b.mp3'], readest: [] },
+      },
+    ];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.setConfigMock).toHaveBeenCalledWith('h1-view1', {
+      ttsPacks: { webdav: ['1-a.mp3', '2-b.mp3'], readest: [] },
+    });
+    expect(h.saveConfigMock).not.toHaveBeenCalled();
+    expect(h.config.updatedAt).toBe(updatedAt);
+    delete config.ttsPacks;
+  });
+
   test('does not touch the view when synced proofread rules match local', async () => {
     h.cfiCompareMock.mockReturnValue(0);
     const rule = { id: 'same', scope: 'book', pattern: 'a', updatedAt: 100 };
@@ -618,6 +946,680 @@ describe('useProgressSync', () => {
     // The pending push is flushed immediately — Device A's last local position
     // reaches the cloud before the reader tears down.
     expect(pushCallCount()).toBeGreaterThanOrEqual(1);
+  });
+
+  // #7041: the server keeps its row unless the pushed updatedAt is newer, and
+  // the auto-save stamps updatedAt ~1.5s after the last turn. A close inside
+  // that window pushed the previous push's updatedAt, the push lost the tie,
+  // and the next open's forward-only pull jumped back to the old position.
+  test('sync-book-progress saves the position before pushing it', async () => {
+    const order: string[] = [];
+    const mutable = h as { view: typeof h.view | null };
+    const view = h.view;
+    let finishSave!: () => void;
+    // The close clears the view state while the save is still on disk; the
+    // push must not need the view.
+    h.eventListeners.set(
+      'flush-progress-save',
+      new Set([
+        () => {
+          order.push('save');
+          mutable.view = null;
+          return new Promise<void>((resolve) => {
+            finishSave = () => {
+              order.push('saved');
+              resolve();
+            };
+          });
+        },
+      ]),
+    );
+    h.syncConfigsMock.mockImplementation(async (...args: unknown[]) => {
+      if (args[3] === 'push') order.push('push');
+    });
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    h.state.progress = { location: 'cfi-loc-back' };
+    await act(async () => {
+      rerender();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      h.eventListeners
+        .get('sync-book-progress')
+        ?.forEach(
+          (fn) =>
+            void fn(new CustomEvent('sync-book-progress', { detail: { bookKey: 'h1-view1' } })),
+        );
+      await flushMicrotasks();
+    });
+    // Nothing is pushed while the save is still being written.
+    expect(order).toEqual(['save']);
+    await act(async () => {
+      finishSave();
+      await flushMicrotasks();
+    });
+
+    mutable.view = view;
+    expect(order).toEqual(['save', 'saved', 'push']);
+    h.syncConfigsMock.mockImplementation(async () => {});
+  });
+
+  // The debounce can expire while the save is on disk; that push would carry
+  // the old updatedAt and be dropped, leaving nothing to push once saved.
+  test('a debounced push that comes due during the save waits for it', async () => {
+    const order: string[] = [];
+    let finishSave!: () => void;
+    h.eventListeners.set(
+      'flush-progress-save',
+      new Set([
+        () => {
+          order.push('save');
+          return new Promise<void>((resolve) => {
+            finishSave = () => {
+              order.push('saved');
+              resolve();
+            };
+          });
+        },
+      ]),
+    );
+    h.syncConfigsMock.mockImplementation(async (...args: unknown[]) => {
+      if (args[3] === 'push') order.push('push');
+    });
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    h.state.progress = { location: 'cfi-loc-back' };
+    await act(async () => {
+      rerender();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      h.eventListeners
+        .get('sync-book-progress')
+        ?.forEach(
+          (fn) =>
+            void fn(new CustomEvent('sync-book-progress', { detail: { bookKey: 'h1-view1' } })),
+        );
+      await flushMicrotasks();
+    });
+    await advance(SYNC_PROGRESS_INTERVAL_SEC * 1000 + 100);
+    expect(order).toEqual(['save']);
+    await act(async () => {
+      finishSave();
+      await flushMicrotasks();
+    });
+
+    expect(order).toEqual(['save', 'saved', 'push']);
+    h.syncConfigsMock.mockImplementation(async () => {});
+  });
+
+  // The manual Sync pull must not start until the flushed push has reached the
+  // server: a pull answered first would bring back the old, further position.
+  test('sync-book-progress pulls only after the flushed push completes', async () => {
+    const order: string[] = [];
+    let finishPush!: () => void;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.syncConfigsMock.mockImplementation(async (...args: unknown[]) => {
+      order.push(args[3] as string);
+      if (args[3] === 'push') {
+        await new Promise<void>((resolve) => {
+          finishPush = () => {
+            order.push('pushed');
+            resolve();
+          };
+        });
+      }
+    });
+
+    h.state.progress = { location: 'cfi-loc-back' };
+    await act(async () => {
+      rerender();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      h.eventListeners
+        .get('sync-book-progress')
+        ?.forEach(
+          (fn) =>
+            void fn(new CustomEvent('sync-book-progress', { detail: { bookKey: 'h1-view1' } })),
+        );
+      await flushMicrotasks();
+    });
+    expect(order).toEqual(['push']);
+    await act(async () => {
+      finishPush();
+      await flushMicrotasks();
+    });
+    expect(order).toEqual(['push', 'pushed', 'pull']);
+    h.syncConfigsMock.mockImplementation(async () => {});
+  });
+
+  // Coming back before the deactivation's save finished used to cancel the
+  // push it was about to flush, leaving the last position unpushed.
+  test('a quick return to the app keeps the deactivation push', async () => {
+    let finishSave!: () => void;
+    h.eventListeners.set(
+      'flush-progress-save',
+      new Set([
+        () =>
+          new Promise<void>((resolve) => {
+            finishSave = resolve;
+          }),
+      ]),
+    );
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.progress = { location: 'cfi-loc-back' };
+    await act(async () => {
+      rerender();
+      await flushMicrotasks();
+    });
+    h.syncConfigsMock.mockClear();
+
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    try {
+      visibility.mockReturnValue('hidden');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await flushMicrotasks();
+      });
+      visibility.mockReturnValue('visible');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        finishSave();
+        await flushMicrotasks();
+      });
+      expect(pushCallCount()).toBe(1);
+      expect(pullCallCount()).toBe(1);
+      const kinds = h.syncConfigsMock.mock.calls.map((c) => (c as unknown[])[3]);
+      expect(kinds).toEqual(['push', 'pull']);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  // #7041: closing the book destroys its views before the close-time push, so
+  // the XPointer can no longer come from a rendered section. Skipping it left
+  // the previous push's XPointer beside the new location, and the next pull
+  // (which takes the further of the two) jumped back to the old position.
+  test('a push after the views are gone converts the XPointer from the book', async () => {
+    h.book.format = 'EPUB';
+    const config = h.config as { xpointer?: string };
+    config.xpointer = '/body/DocFragment[20]/body/p[3]';
+    vi.mocked(getXPointerFromCFI).mockResolvedValueOnce({
+      xpointer: '/body/DocFragment[7]/body/p[1]',
+    });
+    try {
+      const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+      await advance(0);
+      h.state.progress = { location: 'cfi-loc-back' };
+      await act(async () => {
+        rerender();
+        await flushMicrotasks();
+      });
+      await flushAutoSync();
+
+      expect(getXPointerFromCFI).toHaveBeenCalledWith(
+        'cfi-loc',
+        undefined,
+        0,
+        h.state.bookDoc,
+        'EPUB',
+      );
+      expect(config.xpointer).toBe('/body/DocFragment[7]/body/p[1]');
+    } finally {
+      delete config.xpointer;
+    }
+  });
+
+  // Same jump as above when the conversion itself fails: the previous push's
+  // XPointer would go out beside the new location.
+  test('a push whose XPointer conversion fails does not carry the previous XPointer', async () => {
+    h.book.format = 'EPUB';
+    const config = h.config as { xpointer?: string };
+    config.xpointer = '/body/DocFragment[20]/body/p[3]';
+    vi.mocked(getXPointerFromCFI).mockRejectedValueOnce(new Error('no section'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+      await advance(0);
+      h.state.progress = { location: 'cfi-loc-back' };
+      await act(async () => {
+        rerender();
+        await flushMicrotasks();
+      });
+      await flushAutoSync();
+
+      expect(pushCallCount()).toBe(1);
+      expect(config.xpointer).toBe('');
+    } finally {
+      warn.mockRestore();
+      delete config.xpointer;
+    }
+  });
+});
+
+describe('a feed article another device read first (#9348)', () => {
+  const article = (guid: string) => {
+    const slot = slotForArticleId(guid);
+    return { id: String(slot), cfi: CFI.fake.fromIndex(slot) };
+  };
+  const monday = article('monday');
+  const tuesday = article('tuesday');
+  const readTuesday = [{ bookHash: 'h1', location: tuesday.cfi, updatedAt: 2000 }];
+  let bookDoc: { sections: object[] };
+
+  beforeEach(() => {
+    h.book.url = buildFeedBookUrl('https://example.org/feed.xml');
+    h.book.format = 'EPUB';
+    h.config.location = monday.cfi;
+    h.state.bookDoc = bookDoc = { sections: [monday] };
+    h.cfiCompareMock.mockImplementation(CFI.compare);
+    h.state.syncedConfigs = null;
+  });
+
+  // The other device shows the end of the article, from the start of its last
+  // block. A feed has no XPointer to fall back on.
+  test('follows a page that starts at a block', async () => {
+    bookDoc.sections = [monday, tuesday];
+    const location = tuesday.cfi.replace(')', '!/4/370,,/4/1:17)');
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location, updatedAt: 2000 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(location);
+  });
+
+  // A slow feed must not move a reader who has gone back to an article since.
+  test('pulls at once, while the feed is still answering', async () => {
+    h.showFeedUpdate.mockReturnValue(new Promise(() => {}));
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(pullCallCount()).toBe(1);
+  });
+
+  test('waits for the article of the position, and pushes nothing over it meanwhile', async () => {
+    let finish!: (shown: boolean) => void;
+    h.showFeedUpdate.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    h.awaitsFeedUpdate.mockReturnValueOnce(true);
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.syncedConfigs = readTuesday;
+    rerender();
+    await advance(60_000);
+    expect(h.awaitsFeedUpdate).toHaveBeenCalledWith('h1-view1', bookDoc);
+    expect(pullCallCount()).toBe(1);
+    expect(pushCallCount()).toBe(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+
+    bookDoc.sections = [monday, tuesday];
+    finish(true);
+    await advance(0);
+    expect(pullCallCount()).toBe(2);
+    h.state.syncedConfigs = [...readTuesday];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  // Another device reads on while the book is open here.
+  test('follows the answer to a push once its article is here', async () => {
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: monday.cfi, updatedAt: 900 }];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    const [pulls, pushes] = [pullCallCount(), pushCallCount()];
+    expect(pushes).toBe(1);
+
+    let finish!: (shown: boolean) => void;
+    h.showFeedUpdate.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    h.awaitsFeedUpdate.mockReturnValueOnce(true);
+    h.state.syncedConfigs = readTuesday;
+    rerender();
+    await advance(60_000);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+    expect(pushCallCount()).toBe(pushes);
+
+    // A late answer to an earlier push doesn't end the wait.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: monday.cfi, updatedAt: 1500 }];
+    rerender();
+    await flushAutoSync();
+    h.state.progress = { location: 'next-page' };
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(pushes);
+
+    bookDoc.sections = [monday, tuesday];
+    finish(true);
+    await advance(0);
+    expect(pullCallCount()).toBe(pulls + 1);
+    h.state.syncedConfigs = [...readTuesday];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  test('goes there though no pull answers any more, before anything is pushed', async () => {
+    h.showFeedUpdate.mockImplementation(async () => {
+      bookDoc.sections = [monday, tuesday];
+      return true;
+    });
+    h.awaitsFeedUpdate.mockReturnValueOnce(true);
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    bookDoc.sections = [monday];
+    h.state.syncedConfigs = readTuesday;
+    rerender();
+    // Every retry there is.
+    for (const wait of [2000, 5000, 11_000]) await advance(wait);
+    expect(pushCallCount()).toBe(0);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  test('leaves the rest to the new viewer when the book loads again', async () => {
+    h.showFeedUpdate.mockResolvedValue(false);
+    h.awaitsFeedUpdate.mockReturnValueOnce(true);
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.syncedConfigs = readTuesday;
+    rerender();
+    await advance(2000);
+    expect(pullCallCount()).toBe(1);
+    expect(pushCallCount()).toBe(0);
+  });
+
+  // A new device opens on what the feed lists. Then the articles that another
+  // one synced go in before those, and the book loads again.
+  const loadAgainWithTuesday = async (location: string) => {
+    const wednesday = article('wednesday');
+    h.state.bookDoc = bookDoc = { sections: [wednesday, article('thursday')] };
+    // Opening it stamps a config that has no place yet.
+    h.config.location = undefined as never;
+    h.config.updatedAt = 3000;
+    h.state.progress = null;
+    h.showFeedUpdate.mockResolvedValue(false);
+    h.awaitsFeedUpdate.mockReturnValueOnce(true);
+    const first = renderHook(() => useProgressSync('h1-view1'));
+    h.config.location = wednesday.cfi;
+    h.state.progress = { location: wednesday.cfi };
+    first.rerender();
+    await advance(0);
+    h.config.location = location;
+    h.state.progress = { location };
+    h.state.syncedConfigs = readTuesday;
+    first.rerender();
+    await advance(2000);
+    first.unmount();
+
+    bookDoc.sections = [tuesday, ...bookDoc.sections];
+    h.showFeedUpdate.mockResolvedValue(true);
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.syncedConfigs = [...readTuesday];
+    rerender();
+    await advance(0);
+  };
+
+  test('goes back to the place of the other device from a first page no one moved from', async () => {
+    await loadAgainWithTuesday(article('wednesday').cfi);
+    expect(h.view.goTo).toHaveBeenCalledWith(tuesday.cfi);
+  });
+
+  test('stays at the place its reader went to before the book loaded again', async () => {
+    await loadAgainWithTuesday(article('thursday').cfi);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+
+  test('shows new articles without an account too', async () => {
+    const { user } = h;
+    h.user = null as never;
+    try {
+      renderHook(() => useProgressSync('h1-view1'));
+      await advance(0);
+      expect(h.showFeedUpdate).toHaveBeenCalled();
+      expect(h.syncConfigsMock).not.toHaveBeenCalled();
+    } finally {
+      h.user = user;
+    }
+  });
+
+  test('stays put for an article no device could send', async () => {
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    h.state.syncedConfigs = readTuesday;
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+    // And what is read here from now on is sent as ever.
+    await flushAutoSync();
+    const pushes = pushCallCount();
+    h.state.progress = { location: 'next-page' };
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(pushes + 1);
+  });
+});
+
+describe('a feed purged on another device (#9348)', () => {
+  beforeEach(() => {
+    h.book.url = buildFeedBookUrl('https://example.org/feed.xml');
+  });
+
+  // What purgeCloudBookData leaves in the cloud.
+  const purged = { bookHash: 'h1', location: null, xpointer: null, progress: null };
+
+  test('starts over instead of bringing the old position back', async () => {
+    h.state.syncedConfigs = [{ ...purged, updatedAt: 3000 }];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(h.view.goToFraction).toHaveBeenCalledWith(0);
+  });
+
+  test.each([
+    ['read here since the purge', { ...purged, updatedAt: 500 }],
+    ['a row with a position', { ...purged, progress: [2, 100], updatedAt: 3000 }],
+  ])('keeps the position: %s', async (_name, row) => {
+    h.state.syncedConfigs = [row];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+});
+
+describe('useProgressSync — duplicate copies (#7092)', () => {
+  const exact = (updatedAt = 2000) => ({
+    bookHash: 'h1',
+    metaHash: 'm1',
+    location: 'exact-location',
+    progress: [10, 100],
+    updatedAt,
+  });
+  const sibling = (updatedAt: number, current = 60) => ({
+    bookHash: 'h2',
+    metaHash: 'm1',
+    location: 'sibling-location',
+    progress: [current, 100],
+    updatedAt,
+  });
+
+  test.each([
+    1999, 2000,
+  ])('ignores a sibling no newer than this file’s cloud save (%i)', async (updatedAt) => {
+    h.state.syncedConfigs = [sibling(updatedAt), exact()];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('ignores a sibling older than a local save even when it beats the cloud save', async () => {
+    h.state.syncedConfigs = [exact(500), sibling(999)];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('an old furthest copy does not mask a more recent eligible copy', async () => {
+    h.state.syncedConfigs = [sibling(1500, 90), sibling(3000, 40), exact()];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).toHaveBeenCalledWith(0.4);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+
+  test('still restores a newer sibling by fraction on a first open', async () => {
+    h.state.syncedConfigs = [sibling(3000)];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).toHaveBeenCalledWith(0.6);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+
+  test('an initial-page autosave does not block a slow first sibling pull', async () => {
+    h.config.updatedAt = 0;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(2000);
+
+    // Autosave stamps the unchanged initial page while the pull is pending.
+    h.config.updatedAt = 4000;
+    h.state.syncedConfigs = [sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).toHaveBeenCalledWith(0.6);
+  });
+
+  test('direction detection before the first relocation does not block sibling recovery', async () => {
+    h.config.location = '';
+    h.config.updatedAt = 0;
+    h.state.progress = null;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+
+    // docLoadHandler detects RTL/vertical writing before the first relocate.
+    h.config.updatedAt = 4000;
+    h.config.location = 'cfi-start';
+    h.state.progress = { location: 'cfi-start', fraction: 0.01 };
+    rerender();
+    await advance(0);
+
+    h.state.syncedConfigs = [sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).toHaveBeenCalledWith(0.6);
+  });
+
+  test('the fresh-copy exception expires after the first response', async () => {
+    h.config.updatedAt = 0;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    h.config.updatedAt = 4000;
+    h.state.syncedConfigs = [];
+    rerender();
+    await advance(0);
+
+    await act(async () => {
+      for (const listener of h.eventListeners.get('sync-book-progress') ?? []) {
+        await listener(new CustomEvent('sync-book-progress', { detail: { bookKey: 'h1-view1' } }));
+      }
+    });
+    h.state.syncedConfigs = [sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('a saved move during the first pull still rejects an older sibling', async () => {
+    h.config.updatedAt = 0;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(2000);
+
+    h.config.location = 'user-destination';
+    h.config.updatedAt = 4000;
+    h.state.progress = { location: 'user-destination', fraction: 0.1 };
+    h.state.syncedConfigs = [sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('returning to the initial location does not revive the first-pull exception', async () => {
+    h.config.updatedAt = 0;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+
+    h.config.location = 'user-destination';
+    h.config.updatedAt = 4000;
+    h.state.progress = { location: 'user-destination', fraction: 0.1 };
+    rerender();
+    await advance(0);
+
+    h.config.location = 'cfi-loc';
+    h.config.updatedAt = 5000;
+    h.state.progress = { location: 'cfi-loc', fraction: 0.05 };
+    h.state.syncedConfigs = [sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('a slow first pull still respects an exact cloud purge', async () => {
+    h.config.updatedAt = 0;
+    h.state.syncedConfigs = null;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await advance(2000);
+
+    h.config.updatedAt = 5000;
+    h.state.syncedConfigs = [{ ...exact(4000), location: null, progress: null }, sibling(3000)];
+    rerender();
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('still applies the exact file’s forward location when a stale sibling is further', async () => {
+    h.cfiCompareMock.mockReturnValue(-1);
+    h.state.syncedConfigs = [sibling(1500, 90), exact()];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goTo).toHaveBeenCalledWith('exact-location');
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+
+  test('a purged cloud position is not restored from an older copy', async () => {
+    h.state.syncedConfigs = [{ ...exact(4000), location: null, progress: null }, sibling(3000)];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+
+  test('does not move backward for a newer sibling', async () => {
+    h.state.progress = { location: 'cfi-loc', fraction: 0.8 };
+    h.state.syncedConfigs = [sibling(3000), exact()];
+    renderHook(() => useProgressSync('h1-view1'));
+    await advance(0);
+
+    expect(h.view.goToFraction).not.toHaveBeenCalled();
   });
 });
 
@@ -714,5 +1716,189 @@ describe('useProgressSync — KOReader-origin config (#5625)', () => {
 
     expect(h.view.goTo).toHaveBeenCalledWith('epubcfi(/6/30!/4/90/1:0)');
     expect(h.view.goToFraction).not.toHaveBeenCalled();
+  });
+});
+
+// #8129: a reader left open at an earlier page while another device reads on.
+describe('a stale open reader', () => {
+  const pushedConfig = () =>
+    (h.syncConfigsMock.mock.calls.findLast((c) => (c as unknown[])[3] === 'push') as unknown[])[0];
+
+  test('sends the cloud revision it last saw with its push', async () => {
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 900 }];
+    renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+
+    expect(pushedConfig()).toEqual([expect.objectContaining({ baseUpdatedAts: [900] })]);
+  });
+
+  test('sends an empty list when it has seen no cloud row, so a row saved since is kept', async () => {
+    renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+
+    expect(pushedConfig()).toEqual([expect.objectContaining({ baseUpdatedAts: [] })]);
+  });
+
+  test('moves to the newer position the server kept instead of its page turn', async () => {
+    // The page turn here (t=2000) is newer than the other device's save (t=1500).
+    h.config.updatedAt = 2000;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(1);
+
+    h.cfiCompareMock.mockReturnValue(-1);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'remote-ahead', updatedAt: 1500 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledWith('remote-ahead');
+
+    // The next push builds on the row it moved to. Its own refused push stays
+    // listed: the server can only hold that row if this reader wrote it.
+    h.state.progress = { location: 'remote-ahead' };
+    rerender();
+    await flushAutoSync();
+    expect(pushedConfig()).toEqual([expect.objectContaining({ baseUpdatedAts: [1500, 2000] })]);
+  });
+
+  test('sends its own move again when another device only re-saved the cloud position', async () => {
+    // Another device opened the book at the spot this reader last saw and saved
+    // it again. A move made here since (a deliberate rewind, say) still wins.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-seen', updatedAt: 900 }];
+    h.config.location = 'cfi-rewound';
+    h.config.updatedAt = 2000;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(1);
+
+    h.cfiCompareMock.mockImplementation((a, b) => (a === 'cfi-seen' || a === b ? 0 : -1));
+    const resaved = { bookHash: 'h1', location: 'cfi-seen-resaved', updatedAt: 1500 };
+    h.state.syncedConfigs = [resaved];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
+
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(2);
+    expect(pushedConfig()).toEqual([
+      expect.objectContaining({ location: 'cfi-rewound', baseUpdatedAts: [1500, 2000] }),
+    ]);
+
+    // useSync hands the last reply out again whenever `syncing` flips, a failed
+    // push included. The same row must not start another push.
+    h.state.syncedConfigs = [{ ...resaved }];
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(2);
+  });
+
+  test('takes the characters another device set up on the page it was left at', async () => {
+    // Setting them up turns no page, so there is no position to follow, and
+    // this reader's next push would have put its own settings over them.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-seen', updatedAt: 900 }];
+    h.config.updatedAt = 2000;
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    const ttsRoles = { enabled: true, characters: [], updatedAt: 1400 };
+    h.state.syncedConfigs = [
+      { bookHash: 'h1', location: 'cfi-seen', updatedAt: 1500, viewSettings: { ttsRoles } },
+    ];
+    rerender();
+    await advance(0);
+    expect(h.setViewSettingsMock).toHaveBeenCalledExactlyOnceWith(
+      'h1-view1',
+      expect.objectContaining({ ttsRoles }),
+    );
+    expect(h.view.goTo).not.toHaveBeenCalled();
+  });
+
+  test('a push lists its own pushes not yet answered, so they never refuse each other', async () => {
+    // This covers a close or a rewind made while an earlier push is in flight:
+    // once that push lands, the server still takes this one.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 900 }];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+
+    h.config.location = 'cfi-rewound';
+    h.config.updatedAt = 3000;
+    h.state.progress = { location: 'cfi-rewound' };
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(2);
+    expect(pushedConfig()).toEqual([
+      expect.objectContaining({ location: 'cfi-rewound', baseUpdatedAts: [900, 1000] }),
+    ]);
+
+    // Then the first push's own row comes back. It is further on, but not news.
+    h.cfiCompareMock.mockReturnValue(-1);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 1000 }];
+    rerender();
+    await flushAutoSync();
+    expect(h.view.goTo).not.toHaveBeenCalled();
+    expect(pushCallCount()).toBe(2);
+  });
+
+  test('a late reply older than the row it already has changes nothing', async () => {
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 900 }];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+
+    // Another device read on (t=2000), and this reader follows it.
+    h.cfiCompareMock.mockReturnValue(-1);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-remote', updatedAt: 2000 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).toHaveBeenCalledTimes(1);
+
+    // The reply to its own push at t=1000 lands after that.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 1000 }];
+    rerender();
+    await flushAutoSync();
+    expect(pushCallCount()).toBe(1);
+
+    // A rewind now still builds on t=2000, so the server takes it.
+    h.config.location = 'cfi-rewound';
+    h.config.updatedAt = 3000;
+    h.state.progress = { location: 'cfi-rewound' };
+    rerender();
+    await flushAutoSync();
+    expect(pushedConfig()).toEqual([expect.objectContaining({ baseUpdatedAts: [2000, 1000] })]);
+    expect(h.view.goTo).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps its last pushes on the list, so two that commit in reverse order do not lock it out', async () => {
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 900 }];
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+    h.config.updatedAt = 3000;
+    h.state.progress = { location: 'cfi-loc-next' };
+    rerender();
+    await flushAutoSync();
+
+    // The server read both pushes before writing either and kept t=1000. The
+    // reply for t=3000 came back first; the one for t=1000 is older, ignored.
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc-next', updatedAt: 3000 }];
+    rerender();
+    await advance(0);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc', updatedAt: 1000 }];
+    rerender();
+    await advance(0);
+
+    // The next move still lists t=1000, so the server takes it.
+    h.config.updatedAt = 4000;
+    h.state.progress = { location: 'cfi-loc-later' };
+    rerender();
+    await flushAutoSync();
+    expect(pushedConfig()).toEqual([expect.objectContaining({ baseUpdatedAts: [1000, 3000] })]);
+  });
+
+  test('leaves the reader alone when the server saved its push', async () => {
+    const { rerender } = renderHook(() => useProgressSync('h1-view1'));
+    await flushAutoSync();
+
+    h.cfiCompareMock.mockReturnValue(-1);
+    h.state.syncedConfigs = [{ bookHash: 'h1', location: 'cfi-loc-saved', updatedAt: 1000 }];
+    rerender();
+    await advance(0);
+    expect(h.view.goTo).not.toHaveBeenCalled();
   });
 });

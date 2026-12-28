@@ -791,7 +791,8 @@ describe('epubcfi cfi-inert element filtering', () => {
   // yet (before 569cc06), the relocate range's START could anchor on the
   // skip-link. fromRange asks for the skip-link's index, getChildNodes filters it
   // out, findIndex returns -1, the `.filter(x => x.index !== -1)` drops the step,
-  // and the start collapses to the body boundary -> empty start `/4,,`.
+  // and the start collapsed to the body boundary -> empty start `/4,,`. fromRange
+  // now moves such a start out of the skip-link; synced CFIs still hold the form.
   describe('empty-start range CFI from a skip-link-anchored visible range', () => {
     // body: [skip-link(cfi-inert), p×9, last]; with cfi-inert filtered the 10
     // real element children sit at /2../20, so /20 == the section's last block.
@@ -809,12 +810,15 @@ describe('epubcfi cfi-inert element filtering', () => {
         </body>
       </html>`);
 
-    it('generates an empty-start (`,,`) CFI when the range start anchors on the skip-link', () => {
+    it('no longer generates one when the range start anchors on the skip-link (#9389)', () => {
       const doc = page();
       const range = doc.createRange();
       range.setStart(doc.getElementById('skip-link')!, 0);
       range.setEnd(doc.getElementById('last')!.firstChild!, 58);
-      expect(CFI.fromRange(range)).toBe('epubcfi(/4,,/20[last]/1:58)');
+      const cfi = CFI.fromRange(range);
+      // the body's leading whitespace, before the first paragraph
+      expect(cfi).toBe('epubcfi(/4,/1:11,/20[last]/1:58)');
+      expect(isMalformedLocationCfi(cfi)).toBe(false);
     });
 
     it('resolves the empty-start CFI to a range from the section start to the last element', () => {
@@ -840,5 +844,53 @@ describe('epubcfi cfi-inert element filtering', () => {
     it('isMalformedLocationCfi flags the already-synced empty-start CFI so it is discarded', () => {
       expect(isMalformedLocationCfi('epubcfi(/6/24!/4,,/20/1:58)')).toBe(true);
     });
+  });
+});
+
+// A range that ends right before a page break's block, after the spread
+// spacer the paginator inserts before it (readest#6873). The end stopped at
+// the inert spacer and was written as the body, which reads back as its start:
+// the range came back collapsed. An end before the spacer must hold too.
+describe('range end beside an inert element', () => {
+  const page = (spacer: string) =>
+    XHTML(`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>
+<body><p>First</p>${spacer}<p>Second</p></body></html>`);
+  const SPACER = '<foliate-spacer cfi-inert="" aria-hidden="true"></foliate-spacer>';
+
+  // From the start of the first paragraph to the body boundary before `end`
+  const firstTo = (doc: Document, end: Element) => {
+    const range = doc.createRange();
+    range.setStart(doc.querySelector('p')!.firstChild!, 0);
+    range.setEnd(doc.body, Array.from(doc.body.childNodes).indexOf(end));
+    return range;
+  };
+  const second = (doc: Document) => doc.querySelectorAll('p')[1]!;
+  const expected = () => {
+    const doc = page('');
+    return CFI.fromRange(firstTo(doc, second(doc)));
+  };
+
+  it('starts a range that begins at the inert element at the content after it', () => {
+    const range = (doc: Document, start: Node) => {
+      const r = doc.createRange();
+      r.setStart(doc.body, Array.from(doc.body.childNodes).indexOf(start as ChildNode));
+      r.setEnd(second(doc).firstChild!, 6);
+      return r;
+    };
+    const plain = page('');
+    const doc = page(SPACER);
+    const cfi = CFI.fromRange(range(doc, doc.querySelector('[cfi-inert]')!));
+    expect(cfi).toBe(CFI.fromRange(range(plain, second(plain))));
+    expect(CFI.toRange(doc, CFI.parse(cfi)).toString()).toBe('Second');
+  });
+
+  it.each([
+    ['after the inert element', second],
+    ['before the inert element', (doc: Document) => doc.querySelector('[cfi-inert]')!],
+  ])('keeps the text of a range that ends %s', (_, end) => {
+    const doc = page(SPACER);
+    const cfi = CFI.fromRange(firstTo(doc, end(doc)));
+    expect(cfi).toBe(expected());
+    expect(CFI.toRange(doc, CFI.parse(cfi)).toString()).toBe('First');
   });
 });

@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
 const getModule = async () => {
@@ -82,6 +83,31 @@ describe('Proofread selection shortcut (#4717)', () => {
   });
 });
 
+describe('Translated text shortcuts (#8535)', () => {
+  it('binds Shift+T and Alt/Opt+Shift+Up/Down', async () => {
+    const { matchesShortcut } = await import('../../utils/shortcutKeys');
+    const shortcuts = await getDefaults();
+    const press = (key: string, mods: { alt?: boolean; shift?: boolean } = {}) => ({
+      key,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: !!mods.alt,
+      shiftKey: !!mods.shift,
+    });
+    const actionsFor = (event: ReturnType<typeof press>) =>
+      Object.entries(shortcuts)
+        .filter(([, entry]) => matchesShortcut(event, entry.keys))
+        .map(([action]) => action);
+    expect(actionsFor(press('T', { shift: true }))).toEqual(['onToggleEmbeddedTranslation']);
+    expect(actionsFor(press('ArrowUp', { alt: true, shift: true }))).toEqual([
+      'onIncreaseTranslationOpacity',
+    ]);
+    expect(actionsFor(press('ArrowDown', { alt: true, shift: true }))).toEqual([
+      'onDecreaseTranslationOpacity',
+    ]);
+  });
+});
+
 describe('No identical keybinding lists across actions (#3675)', () => {
   // Pre-existing pairs where two actions intentionally share the exact
   // same key list — both handlers guard on runtime context.
@@ -89,12 +115,17 @@ describe('No identical keybinding lists across actions (#3675)', () => {
   // class of bug as #3675.
   const KNOWN_PAIRS: ReadonlySet<string> = new Set([
     'onSearchSelection,onShowSearchBar', // ctrl+f / cmd+f
+    // n: Next Match only while a vim find is live; listed ahead of Toggle
+    // Notebook in one shortcut listener and falls through otherwise (#7281).
+    'onToggleNotebook,onVimNextMatch',
   ]);
 
   it('should not have two actions with exactly the same key list', async () => {
     const shortcuts = await getDefaults();
     const keyListToActions = new Map<string, string[]>();
     for (const [name, entry] of Object.entries(shortcuts)) {
+      // Unbound actions share no key.
+      if (entry.keys.length === 0) continue;
       const id = [...entry.keys].sort().join(',').toLowerCase();
       const actions = keyListToActions.get(id) ?? [];
       actions.push(name);
@@ -298,6 +329,7 @@ describe('Default bindings that always fire', () => {
     'onTTSGoNextParagraph',
     'onTTSGoPreviousParagraph',
     'onTTSHighlightSentence',
+    'onTTSHighlightParagraph',
     'onReloadPage',
     'onGoLeft',
     'onGoRight',
@@ -316,6 +348,9 @@ describe('Default bindings that always fire', () => {
     'onZoomIn',
     'onZoomOut',
     'onResetZoom',
+    'onToggleEmbeddedTranslation',
+    'onIncreaseTranslationOpacity',
+    'onDecreaseTranslationOpacity',
   ] as const;
 
   it('no action shadows a later one', async () => {
@@ -338,6 +373,40 @@ describe('Default bindings that always fire', () => {
       }
     }
     expect(shadowed).toEqual([]);
+  });
+});
+
+describe('One-page turn bindings (#9705)', () => {
+  it('shares Shift+Left/Right with Previous and Next Page, which get them when it declines', async () => {
+    const shortcuts = await getDefaults();
+    expect(shortcuts.onGoNextOnePage.keys).toEqual(['shift+ArrowRight']);
+    expect(shortcuts.onGoPrevOnePage.keys).toEqual(['shift+ArrowLeft']);
+    expect(shortcuts.onGoNext.keys).toContain('shift+ArrowRight');
+    expect(shortcuts.onGoPrev.keys).toContain('shift+ArrowLeft');
+  });
+
+  it('leaves a key the user gave to another action before these existed', async () => {
+    const mod = await getModule();
+    localStorage.setItem(
+      'customShortcuts',
+      JSON.stringify({
+        onZoomIn: ['ctrl+=', 'shift+ArrowRight'],
+        onGoNext: ['shift+ArrowDown', 'PageDown'],
+      }),
+    );
+    const shortcuts = mod.loadShortcuts();
+    expect(shortcuts.onZoomIn.keys).toContain('shift+ArrowRight');
+    expect(shortcuts.onGoNextOnePage.keys).toEqual([]);
+    expect(shortcuts.onGoPrevOnePage.keys).toEqual(['shift+ArrowLeft']);
+  });
+
+  it('keeps a default shared with a customized action', async () => {
+    const mod = await getModule();
+    localStorage.setItem(
+      'customShortcuts',
+      JSON.stringify({ onGoNext: ['shift+ArrowRight', 'PageDown', 'x'] }),
+    );
+    expect(mod.loadShortcuts().onGoNextOnePage.keys).toEqual(['shift+ArrowRight']);
   });
 });
 

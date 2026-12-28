@@ -11,17 +11,47 @@ import type { FileSyncBackendKind } from '@/services/sync/file/providerRegistry'
  * Providers are INDEPENDENT (#5062): any subset may sync the library at once,
  * including none. Readest Cloud's flag has a derived default so an absent value
  * reproduces the old exclusive behaviour; every third-party backend is a plain
- * per-device `enabled` flag. Account-level data (settings replicas, reading
- * stats, dictionaries/fonts, translations) always syncs via Readest Cloud while
- * signed in, regardless of this selection.
+ * per-device `enabled` flag. Custom fonts follow the same selection (#7793).
+ * Other account-level data (settings replicas, reading stats, dictionaries,
+ * translations) always syncs via Readest Cloud while signed in, regardless of
+ * this selection.
  */
 export type CloudSyncProviderKind = 'readest' | FileSyncBackendKind;
 
 /** Settings slice key for a third-party backend kind. */
 export const settingsKeyForBackend = (
   kind: FileSyncBackendKind,
-): 'webdav' | 'googleDrive' | 's3' | 'onedrive' | 'icloud' =>
+): 'webdav' | 'googleDrive' | 's3' | 'onedrive' | 'icloud' | 'dropbox' =>
   kind === 'gdrive' ? 'googleDrive' : kind;
+
+/** Providers whose saved connection the Integrations page can Forget (#7799). */
+export type ForgettableConnection = 'webdav' | 's3';
+
+/**
+ * Reset a provider's server address and login to the defaults. Per-device
+ * state (`enabled`, `deviceId`, sync toggles, cursors) is kept: Forget only
+ * removes what the user typed into the connect form.
+ */
+export const withConnectionForgotten = (
+  settings: SystemSettings,
+  kind: ForgettableConnection,
+): SystemSettings =>
+  kind === 'webdav'
+    ? {
+        ...settings,
+        webdav: { ...settings.webdav, serverUrl: '', username: '', password: '', rootPath: '/' },
+      }
+    : {
+        ...settings,
+        s3: {
+          ...settings.s3,
+          endpoint: '',
+          region: 'auto',
+          bucket: '',
+          accessKeyId: '',
+          secretAccessKey: '',
+        },
+      };
 
 /** Human-readable provider name (product names — deliberately untranslated). */
 export const cloudProviderDisplayName = (kind: CloudSyncProviderKind): string =>
@@ -35,7 +65,9 @@ export const cloudProviderDisplayName = (kind: CloudSyncProviderKind): string =>
           ? 'OneDrive'
           : kind === 'icloud'
             ? 'iCloud'
-            : 'Readest Cloud';
+            : kind === 'dropbox'
+              ? 'Dropbox'
+              : 'Readest Cloud';
 
 /**
  * The third-party backends the user has switched on, in a STABLE order that
@@ -50,6 +82,7 @@ export const getEnabledFileSyncBackends = (
   if (settings?.s3?.enabled) enabled.push('s3');
   if (settings?.onedrive?.enabled) enabled.push('onedrive');
   if (settings?.icloud?.enabled) enabled.push('icloud');
+  if (settings?.dropbox?.enabled) enabled.push('dropbox');
   return enabled;
 };
 
@@ -116,7 +149,7 @@ export const getCachedCustomizationPurchased = (): boolean => cachedCustomizatio
 export interface CloudSyncGate {
   /** Readest Cloud syncs the library channels (rows, progress, notes, files). */
   readest: boolean;
-  /** Third-party backends the user switched on, in the fixed webdav/gdrive/s3/onedrive/icloud order. */
+  /** Third-party backends the user switched on, in the fixed webdav/gdrive/s3/onedrive/icloud/dropbox order. */
   backends: FileSyncBackendKind[];
   /**
    * True when third-party backends are switched on but the plan does not allow
@@ -192,6 +225,12 @@ export const applySyncBooksAutoEnable = (settings: SystemSettings): boolean => {
       case 'icloud':
         if (settings.icloud && !settings.icloud.syncBooks) {
           settings.icloud = { ...settings.icloud, syncBooks: true };
+          changed = true;
+        }
+        break;
+      case 'dropbox':
+        if (settings.dropbox && !settings.dropbox.syncBooks) {
+          settings.dropbox = { ...settings.dropbox, syncBooks: true };
           changed = true;
         }
         break;

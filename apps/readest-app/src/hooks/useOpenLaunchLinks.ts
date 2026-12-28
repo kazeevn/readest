@@ -5,6 +5,7 @@ import { useEnv } from '@/context/EnvContext';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useBookTransferActions } from '@/app/library/hooks/useBookTransferActions';
+import { ensureLibraryGroupByType } from '@/app/library/utils/libraryUtils';
 import { isTauriAppPlatform } from '@/services/environment';
 import { LibraryGroupByType } from '@/types/settings';
 import { isAudiobook } from '@/utils/audiobook';
@@ -135,7 +136,7 @@ export function useOpenLaunchLinks() {
         open: () => {
           // Android Auto cold-resume: start read-aloud once this book's view inits.
           if (book.autoplay) setPendingTTSAutoplay(book.bookHash);
-          return openBook(book.bookHash);
+          return openBook(book.bookHash, book.cfi);
         },
       };
     }
@@ -153,10 +154,10 @@ export function useOpenLaunchLinks() {
         id: 'launchWidgetLinkUrls',
         needsLibrary: false,
         open: () => {
-          const axes: string[] = Object.values(LibraryGroupByType);
-          if (group.groupBy !== LibraryGroupByType.None && axes.includes(group.groupBy)) {
+          const groupBy = ensureLibraryGroupByType(group.groupBy, LibraryGroupByType.None);
+          if (groupBy !== LibraryGroupByType.None) {
             router.push(
-              `/library?groupBy=${group.groupBy}&group=${encodeURIComponent(group.groupId)}`,
+              `/library?groupBy=${encodeURIComponent(groupBy)}&group=${encodeURIComponent(group.groupId)}`,
             );
           }
           // A group opens within the Library, which never unmounts to release the gate.

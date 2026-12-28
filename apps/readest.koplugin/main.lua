@@ -28,6 +28,10 @@ local API_CALL_DEBOUNCE_DELAY = 30
 -- settle after wake (kosync uses the same 1s), and coalesces rapid triggers
 -- into a single pull for the book you settle on (#5006).
 local BACKGROUND_PULL_DELAY = 1
+-- How often, and how many times, the wake pull checks for the network first
+-- (up to 60 s; a Kindle took 3 to 11 s to get Wi-Fi back, #7159).
+local WAKE_NETWORK_CHECK_INTERVAL = 2
+local WAKE_NETWORK_CHECKS = 30
 
 -- KOReader's "Action when Wi-Fi is off" (Network settings). nil is "prompt",
 -- the default; "turn on" brings Wi-Fi up without asking; "ignore" (Android)
@@ -124,6 +128,21 @@ function ReadestSync:onReaderReady()
         self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
     end
     self:onDispatcherRegisterReaderActions()
+    self:watchRemovals()
+end
+
+-- Tell onAnnotationsModified of the removals KOReader doesn't: it sends no event
+-- for a plain bookmark removed from the bookmark list, and up to v2024.11 the one
+-- for a highlight doesn't say that it was removed.
+function ReadestSync:watchRemovals()
+    local removeItemByIndex = self.ui.bookmark.removeItemByIndex
+    self.ui.bookmark.removeItemByIndex = function(bookmark, index)
+        local item = self.ui.annotation.annotations[index]
+        removeItemByIndex(bookmark, index)
+        if self.removed_item ~= item then
+            self:onAnnotationsModified({ item, index_modified = -index })
+        end
+    end
 end
 
 -- Schedule the background pull of the open book's config, notes and stats.
@@ -142,6 +161,32 @@ function ReadestSync:scheduleBackgroundPull(delay)
         end
     end
     UIManager:scheduleIn(delay, self.background_pull_task)
+end
+
+-- The wake pull waits until Wi-Fi has an address and a default route. On a
+-- Kindle the firmware brings Wi-Fi back a few seconds after wake, and unless
+-- "Restore Wi-Fi connection on resume" is on, KOReader sends no
+-- NetworkConnected to rerun a pull that ran too early. isOnline (a DNS
+-- lookup) can say yes before there is a route, so it isn't enough (#7159).
+-- After the last check the pull runs anyway, and its offline handling applies.
+-- The wait is held in background_pull_task, so other triggers replace it and
+-- closing cancels it.
+function ReadestSync:scheduleWakePull(checks)
+    if checks < WAKE_NETWORK_CHECKS
+            and not (NetworkMgr:isConnected() and NetworkMgr:hasDefaultRoute()) then
+        if self.background_pull_task then
+            UIManager:unschedule(self.background_pull_task)
+        end
+        self.background_pull_task = function()
+            self.background_pull_task = nil
+            if self.settings.auto_sync and self.settings.access_token and self.ui.document then
+                self:scheduleWakePull(checks + 1)
+            end
+        end
+        UIManager:scheduleIn(WAKE_NETWORK_CHECK_INTERVAL, self.background_pull_task)
+        return
+    end
+    self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
 end
 
 -- Reverse-lookup table: file extension (lowercase) → Readest format
@@ -770,6 +815,10 @@ function ReadestSync:showSyncInfo()
         _("Identifiers"),
         #info.identifiers > 0 and table.concat(info.identifiers, ", ") or placeholder,
     })
+    -- KOReader's KOSync "File name" checksum hashes this name; Readest's Sync
+    -- Info shows the one it hashes, so the two can be matched (#7864).
+    local _dir, filename = require("util").splitFilePathName(self.ui.document.file)
+    table.insert(kv_pairs, { _("File Name"), filename ~= "" and filename or placeholder })
     table.insert(kv_pairs, { _("Last Synced"), last_synced_label })
 
     UIManager:show(KeyValuePage:new{
@@ -970,6 +1019,7 @@ function ReadestSync:openLibrary()
         settings  = self.settings,
         sync_path = self.path,
         sync_auth = SyncAuth,
+        ui        = self.ui,
     })
 end
 
@@ -1158,13 +1208,10 @@ function ReadestSync:onPageUpdate(page)
 end
 
 -- Waking the device with a book already open should pull like reopening
--- the book does (issue #4924). Delayed because Wi-Fi is usually still
--- coming back up right after wake; with "Action when Wi-Fi is off: prompt"
--- the pull skips if it isn't, and onNetworkConnected reruns it (KOReader
--- turns Wi-Fi off on suspend, so on Kobo/Kindle that rerun, once "Restore
--- Wi-Fi connection on resume" has finished, is the path that actually
--- pulls). On devices where Suspend/Resume also fire on focus changes
--- (Android), the debounce keeps this from hammering the API.
+-- the book does (issue #4924). It waits for the network first, since Wi-Fi
+-- is usually still coming back up right after wake (see scheduleWakePull).
+-- On devices where Suspend/Resume also fire on focus changes (Android), the
+-- debounce keeps this from hammering the API.
 function ReadestSync:onResume()
     -- Guarded because some tests construct a plugin table without calling
     -- init() (see onCloseWidget). The service kept running while suspended
@@ -1183,7 +1230,17 @@ function ReadestSync:onResume()
         return
     end
     self.last_resume_sync_timestamp = now
-    self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
+    self:scheduleWakePull(0)
+end
+
+-- Whether a bookmark was toggled off. Up to v2024.11 KOReader sends the same event
+-- when it is toggled on, so look for it. By its page, as the item can be a copy.
+function ReadestSync:isToggledOff(items)
+    if items.index_modified or not items[1] or items[1].drawer then return false end
+    for _, item in ipairs(self.ui.annotation.annotations) do
+        if not item.drawer and item.page == items[1].page then return false end
+    end
+    return true
 end
 
 function ReadestSync:onAnnotationsModified(items)
@@ -1191,17 +1248,26 @@ function ReadestSync:onAnnotationsModified(items)
     -- deleted item at items[1]. Capture a tombstone now, before the item is gone
     -- for good — the push walk only sees live annotations, so without this the
     -- deletion never reaches the server (issue #4119, push direction).
-    if self.settings.access_token and items and items.index_modified
-            and items.index_modified < 0 and items[1] then
-        SyncAnnotations:recordDeletion(self.ui.doc_settings, items[1])
+    if items and ((items.index_modified or 0) < 0 or self:isToggledOff(items)) then
+        self.removed_item = items[1]
+        if self.settings.access_token and items[1] then
+            SyncAnnotations:recordDeletion(self.ui.doc_settings, items[1])
+        end
+    elseif items then
+        SyncAnnotations:assignNoteId(self.ui, items)
     end
-    if self.settings.auto_sync and self.settings.access_token then
+    -- One push for all the notes changed at once.
+    if self.settings.auto_sync and self.settings.access_token and not self.notes_push_pending then
+        self.notes_push_pending = true
         UIManager:nextTick(function()
+            self.notes_push_pending = nil
             self:pushBookNotes(false)
         end)
     end
 end
 
+-- Retry a skipped pull on reconnect, preserving any pending wake wait's
+-- route checks and original limit.
 function ReadestSync:onNetworkConnected()
     if self.settings.localsend_enabled then
         self.localsend:startService(true)
@@ -1218,7 +1284,11 @@ function ReadestSync:onNetworkConnected()
         return
     end
     self.pull_pending_offline = nil
-    self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
+    -- A pending wake wait already checks for an address and a route. Keep
+    -- its original limit: NetworkConnected can arrive before routing is ready.
+    if not self.background_pull_task then
+        self:scheduleBackgroundPull(BACKGROUND_PULL_DELAY)
+    end
 end
 
 function ReadestSync:onNetworkDisconnected()

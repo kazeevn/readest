@@ -41,11 +41,14 @@ msgstr "%2 න් %1 බාගත විය (%3 මඟ හැරියා)."
 msgid "Downloaded %1 of %2."
 msgstr "%2 න් %1 බාගත විය."
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "බාගත කිරීම සක්‍රීය කිරීමට පළමුව ගොනු කළමනාකරුවේ මුල් ෆෝල්ඩරය සකසන්න."
-
 msgid "No books to download."
 msgstr "බාගත කිරීමට පොත් නැත."
+
+msgid "Pick a folder for downloaded books"
+msgstr "බාගත කළ පොත් සඳහා ෆෝල්ඩරයක් තෝරන්න"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "බාගත කිරීම සක්‍රීය කිරීමට පළමුව ගොනු කළමනාකරුවේ මුල් ෆෝල්ඩරය සකසන්න."
 
 msgid "Library view"
 msgstr "පුස්තකාල දසුන"
@@ -95,6 +98,15 @@ msgstr "බැස යන"
 msgid "Ascending"
 msgstr "ආරෝහණ"
 
+msgid "Download to"
+msgstr "බාගත කරන ස්ථානය"
+
+msgid "Download folder"
+msgstr "බාගත කිරීමේ ෆෝල්ඩරය"
+
+msgid "Ask each time"
+msgstr "සෑම විටම විමසන්න"
+
 msgid "Actions"
 msgstr "ක්‍රියා"
 
@@ -112,9 +124,6 @@ msgstr "පුස්තකාලය නැවත පරිලෝකනය කර
 
 msgid "Download folder…"
 msgstr "බාගත කිරීමේ ෆෝල්ඩරය…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "බාගත කළ පොත් සඳහා ෆෝල්ඩරයක් තෝරන්න"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "පුස්තකාලය විවෘත කිරීමට Readest හි පුරන්න"
@@ -184,6 +193,12 @@ msgstr "මෙම පොත වළාකුළු සහ උපාංගයෙ�
 
 msgid "Remove"
 msgstr "ඉවත් කරන්න"
+
+msgid "Remove from Library, Keep File"
+msgstr "පුස්තකාලයෙන් ඉවත් කරන්න, ගොනුව තබා ගන්න"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "මෙම පොත ඔබේ පුස්තකාලයෙන් සහ වලාකුළෙන් ඉවත් කරන්නද? ගොනුව මෙම උපාංගයේ පවතී."
 
 msgid "Remove from Cloud Only"
 msgstr "වළාකුළුවෙන් පමණක් ඉවත් කරන්න"
@@ -287,14 +302,14 @@ msgstr "පොතක් විවෘතව නැත"
 msgid "Uploaded to Readest:"
 msgstr "Readest වෙත උඩුගත කරන ලදී:"
 
+msgid "Auto sync"
+msgstr "ස්වයංක්‍රීය සමමුහූර්ත"
+
 msgid "Log in Readest Account"
 msgstr "Readest ගිණුමට පිවිසෙන්න"
 
 msgid "Log out as %1"
 msgstr "%1 ලෙස ඉවත් වන්න"
-
-msgid "Auto sync"
-msgstr "ස්වයංක්‍රීය සමමුහූර්ත"
 
 msgid "Readest library"
 msgstr "Readest පුස්තකාලය"
@@ -349,6 +364,9 @@ msgstr "පොතේ ඇඟිලි සලකුණ"
 
 msgid "Identifiers"
 msgstr "හඳුනාගැනීම්"
+
+msgid "File Name"
+msgstr "ගොනුවේ නම"
 
 msgid "Last Synced"
 msgstr "අවසන් සමමුහූර්තකරණය"
@@ -524,17 +542,26 @@ msgstr "පිවිසෙන්න"
 msgid "Please enter both email and password"
 msgstr "කරුණාකර ඊමේල් සහ මුරපදය දෙකම ඇතුළත් කරන්න"
 
+msgid "Sign in with a code"
+msgstr "කේතයකින් පුරනය වන්න"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "කරුණාකර මුලින්ම Supabase URL සහ API යතුර වින්‍යාස කරන්න"
 
 msgid "Logging in..."
 msgstr "පිවිසෙමින්…"
 
+msgid "Login failed: %1"
+msgstr "පිවිසීම අසාර්ථකයි: %1"
+
 msgid "Successfully logged in to Readest"
 msgstr "Readest වෙත සාර්ථකව පිවිසුණි"
 
-msgid "Login failed: %1"
-msgstr "පිවිසීම අසාර්ථකයි: %1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "Readest වෙත පුරනය වූ දුරකථනයකින් QR කේතය ස්කෑන් කරන්න, නැතහොත් %1 විවෘත කර මෙම කේතය ඇතුළත් කරන්න:\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "කේතය කල් ඉකුත් විය. කරුණාකර නැවත උත්සාහ කරන්න."
 
 msgid "Logged out from Readest"
 msgstr "Readest වෙතින් ඉවත් විය"

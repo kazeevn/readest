@@ -1,6 +1,7 @@
+// @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/react';
-import { useRef } from 'react';
+import { act, cleanup, render } from '@testing-library/react';
+import { useEffect, useRef, useState } from 'react';
 import { usePullToRefresh } from '@/hooks/usePullToRefresh';
 
 // jsdom has no Touch/TouchEvent constructors; the hook only reads
@@ -18,16 +19,52 @@ const touchEvent = (type: string, x: number, y: number): Event => {
 // pull gesture must drag every wrapper, not just the first, or the shelf stays
 // pinned while the grid slides down.
 const Harness = ({ onRefresh }: { onRefresh: () => void }) => {
-  const ref = useRef<HTMLDivElement>(null);
-  usePullToRefresh(ref, onRefresh);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  usePullToRefresh(scroller, onRefresh);
   return (
     <div>
-      <div data-testid='scroller' ref={ref}>
+      <div data-testid='scroller' ref={setScroller}>
         <div data-testid='recent-shelf' className='transform-wrapper' />
         <div data-testid='book-grid' className='transform-wrapper' />
       </div>
     </div>
   );
+};
+
+// Virtuoso hands its scroller to `scrollerRef` from a passive effect.
+const VirtuosoLikeScroller = ({
+  onScroller,
+}: {
+  onScroller: (el: HTMLDivElement | null) => void;
+}) => {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    onScroller(ref.current);
+    return () => onScroller(null);
+  }, [onScroller]);
+  return (
+    <div data-testid='scroller' ref={ref}>
+      <div data-testid='book-grid' className='transform-wrapper' />
+    </div>
+  );
+};
+
+const latePage = { showScroller: () => {}, renderWithoutChange: () => {} };
+
+// Wired as the library page wires the bookshelf scroller.
+const LatePage = ({ onRefresh }: { onRefresh: () => void }) => {
+  const [showScroller, setShowScroller] = useState(false);
+  const [tick, setTick] = useState(0);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  usePullToRefresh(scroller, onRefresh);
+  latePage.showScroller = () => setShowScroller(true);
+  // Set and set back in one batch: React renders, finds nothing changed and
+  // bails out of the render.
+  latePage.renderWithoutChange = () => {
+    setTick(tick + 1);
+    setTick(tick);
+  };
+  return <div>{showScroller && <VirtuosoLikeScroller onScroller={setScroller} />}</div>;
 };
 
 afterEach(() => {
@@ -61,6 +98,23 @@ const mockScrollMetrics = (
 };
 
 describe('usePullToRefresh', () => {
+  it.each([
+    false,
+    true,
+  ])('does not refresh when a held touch becomes an item drag (active at start: %s)', (activeAtStart) => {
+    const onRefresh = vi.fn();
+    const { getByTestId } = render(<Harness onRefresh={onRefresh} />);
+    const scroller = getByTestId('scroller');
+    if (activeAtStart) scroller.parentElement!.dataset['dragging'] = 'true';
+    scroller.dispatchEvent(touchEvent('touchstart', 0, 0));
+    scroller.parentElement!.dataset['dragging'] = 'true';
+    scroller.dispatchEvent(touchEvent('touchmove', 0, 200));
+    scroller.dispatchEvent(touchEvent('touchend', 0, 200));
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(scroller.parentElement!.querySelector('.pull-refresh-loading')).toBeNull();
+    expect(getByTestId('book-grid').style.transform).not.toContain('translate3d');
+  });
+
   it('drags every transform-wrapper in the scroller during the pull', () => {
     const { getByTestId } = render(<Harness onRefresh={() => {}} />);
     const scroller = getByTestId('scroller');
@@ -209,6 +263,27 @@ describe('usePullToRefresh', () => {
     scroller.dispatchEvent(touchEvent('touchmove', 0, 200));
 
     expect(getByTestId('book-grid').style.transform).toBe('');
+  });
+
+  // The library's scroller is Virtuoso's. It mounts after the library page's
+  // first render and reaches the page through `scrollerRef`, which Virtuoso
+  // calls from its own passive effect. The page's next render can be one React
+  // throws away because no state changed; it drops that render's effects, so
+  // the hook must still be listening once the scroller is there.
+  it('listens on a scroller a child hands over after mount, across a bailed-out render', () => {
+    const onRefresh = vi.fn();
+    const { getByTestId } = render(<LatePage onRefresh={onRefresh} />);
+
+    act(() => latePage.showScroller());
+    act(() => latePage.renderWithoutChange());
+
+    const scroller = getByTestId('scroller');
+    scroller.dispatchEvent(touchEvent('touchstart', 0, 0));
+    scroller.dispatchEvent(touchEvent('touchmove', 0, 150));
+    expect(scroller.parentElement!.querySelector('.pull-refresh-loading')).not.toBeNull();
+    scroller.dispatchEvent(touchEvent('touchend', 0, 150));
+
+    expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
   it('resets every transform-wrapper when the pull is released early', () => {

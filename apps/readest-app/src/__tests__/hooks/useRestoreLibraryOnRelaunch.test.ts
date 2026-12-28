@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
 
@@ -44,6 +45,12 @@ describe('useRestoreLibraryOnRelaunch', () => {
   it('reopens the library when the app is relaunched with only reader windows open', async () => {
     windowLabels = ['reader-1', 'reader-0'];
     await relaunch(['/usr/bin/readest']);
+    expect(ensureMainLibraryWindow).toHaveBeenCalledWith({ hasWindow: true });
+  });
+
+  it('reopens the library when the relaunch carries only flags', async () => {
+    windowLabels = ['reader-0'];
+    await relaunch(['/usr/bin/readest', '--ozone-platform=x11']);
     expect(ensureMainLibraryWindow).toHaveBeenCalledWith({ hasWindow: true });
   });
 

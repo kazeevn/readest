@@ -44,3 +44,25 @@ Moved from MEMORY.md to keep the index small. One line per memory; open the link
 - [ABS cover before shelving](abs-cover-before-shelving-6564.md) MERGED #6564 (2e0b689f3)…
 - [#6428 koplugin session expired](koplugin-session-expired-6428.md) MERGED #6445 (489eb705d)…
 - [Scrolled-mode cover never relocates = no progress sync](scrolled-cover-no-relocate-progress-sync.md) MERGED #6130 (fff0a08ad) +…
+- [#6896 KOSync FB2 → KOReader cover](kosync-fb2-docfragment-xpointer-6896.md) MERGED #6905 (2d37bbfc2); FB2 ↔ /FictionBook/body[1]/<tag>[N]; headless CREngine recipe
+- [#6700 sign-out logged out all devices](signout-global-scope-6700.md) fixed #6709
+- [#6663 deletes undeleted by pull merge](book-tombstone-updatedat-6663.md) MERGED #6682
+- [#5570 KOSync/BookOrbit custom headers](custom-headers-kosync-bookorbit-5570.md) MERGED
+- [#5661 "Synced in an hour"](sync-clock-skew-lastsynced-5661.md) clamp MERGED #5674
+- [#5931 S3 Full Sync never restores covers](pr-6116-cover-repair-review.md) MERGED #6116
+- [#6933 macOS 26+ forked worker getaddrinfo](koplugin-macos-fork-getaddrinfo-6933.md) MERGED #7021
+- [Cloud delete missed hash-named files](storage-delete-hash-key-and-desktop-cache-7063.md) #7063 + #7066 MERGED
+- [#6816 synced cover stuck after failed download](cover-sync-failed-download-stuck-6816.md) MERGED #7116
+- [#6685 exit leaves sync workers running](koplugin-exit-orphan-sync-workers-6685.md) MERGED #7293
+- [#8095 stats push 500: NUL in a KOReader title](postgres-nul-unicode-escape-stats-push-8095.md) "unsupported Unicode escape sequence"; MERGED #8097
+
+
+## Moved from the index 2026-12-16
+- [#7538 sign-in every launch: auth-cf proxy fallback](signin-every-launch-auth-proxy-7538.md) MERGED #7540
+- [Auth proxy can't forward a browser UA with the secret key](auth-proxy-secret-key-browser-ua.md) broke prod sign-in 11-28; FIXED #8046, deployed
+- [Sign-up "email rate limit exceeded"](private-auth-email-rate-limit-2026-11-28.md) project email cap raised 11-28; not the proxy
+- [#6623 shelf % stale after quit](library-progress-lost-on-quit-6623.md)
+- [#6544 note text wiped on reopen](note-edit-clock-skew-sync-wipe-6544.md)
+- [#5675 font sync "Unknown error"](font-sync-download-unknown-error-5675.md) PR #5700
+- [#6427 OneDrive create folder 400](onedrive-approot-create-folder-400-6427.md)
+- [#7503 Kavita KOSync zero-based percentage](kavita-kosync-zero-based-percentage-7503.md) MERGED #7513

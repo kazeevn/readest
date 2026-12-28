@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock dependencies before importing the module under test
@@ -65,6 +66,7 @@ import {
 } from '@/app/opds/utils/opdsUtils';
 import type { OPDSBaseLink, OPDSCatalog, OPDSSearch } from '@/types/opds';
 import { fetchWithAuth } from '@/app/opds/utils/opdsReq';
+import { isTauriAppPlatform } from '@/services/environment';
 
 const mockFetchWithAuth = vi.mocked(fetchWithAuth);
 
@@ -699,6 +701,43 @@ describe('opdsUtils', () => {
       expect(result.error).toContain('Authentication required');
     });
 
+    // #8711: eBooks.com's bookshelf answers 401 with an OPDS Authentication
+    // Document; the catalog signs in when it is opened.
+    it('accepts a catalog whose 401 offers a browser sign-in, in the app only', async () => {
+      const authDoc = JSON.stringify({
+        id: 'https://library.ebooks.com',
+        title: 'My Library',
+        authentication: [
+          {
+            type: 'http://opds-spec.org/auth/oauth/implicit',
+            links: [{ rel: 'authenticate', href: 'https://auth.ebooks.com/connect/authorize' }],
+          },
+        ],
+      });
+      const answer401 = () =>
+        mockFetchWithAuth.mockResolvedValue({
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          url: 'https://gateway.ebooks.com/library/v1/library',
+          text: () => Promise.resolve(authDoc),
+          headers: new Headers({ 'Content-Type': 'application/opds-authentication+json' }),
+        } as Response);
+
+      vi.mocked(isTauriAppPlatform).mockReturnValue(true);
+      answer401();
+      expect(await validateOPDSURL('https://gateway.ebooks.com/library/v1/library')).toEqual({
+        isValid: true,
+      });
+
+      // The web app has no sign-in view to open it with.
+      vi.mocked(isTauriAppPlatform).mockReturnValue(false);
+      answer401();
+      expect((await validateOPDSURL('https://gateway.ebooks.com/library/v1/library')).isValid).toBe(
+        false,
+      );
+    });
+
     it('should return error for non-OK HTTP response', async () => {
       mockFetchWithAuth.mockResolvedValue({
         ok: false,
@@ -853,7 +892,7 @@ describe('opdsUtils', () => {
         headers: new Headers(),
       } as Response);
 
-      await validateOPDSURL('https://example.com/opds', 'user', 'pass', true, customHeaders);
+      await validateOPDSURL('https://example.com/opds', 'user', 'pass', true, customHeaders, true);
 
       expect(mockFetchWithAuth).toHaveBeenCalledWith(
         'https://example.com/opds',
@@ -862,6 +901,7 @@ describe('opdsUtils', () => {
         true,
         expect.objectContaining({ signal: expect.anything() }),
         customHeaders,
+        true,
       );
     });
   });

@@ -1,5 +1,7 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Book } from '@/types/book';
+import type { Book, BookNote } from '@/types/book';
+import type { SystemSettings } from '@/types/settings';
 
 const mockOpen = vi.hoisted(() => vi.fn());
 const mockPartialMD5 = vi.hoisted(() => vi.fn());
@@ -31,6 +33,7 @@ vi.mock('@/libs/storage', () => ({
 }));
 
 import { BaseAppService } from '@/services/appService';
+import { ingestFile } from '@/services/ingestService';
 
 class TestAppService extends BaseAppService {
   protected fs = {
@@ -159,6 +162,32 @@ describe('importBook config preservation (issue #5716)', () => {
     expect(configWrites(fs)).toHaveLength(1);
   });
 
+  it('leaves no book behind when the notes it starts with cannot be saved', async () => {
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(false);
+    fs.writeFile.mockImplementation(async (_path: string, _base: string, content: unknown) => {
+      if (typeof content === 'string' && content.includes('a highlight')) throw new Error('full');
+    });
+    const note: BookNote = {
+      id: 'n1',
+      type: 'annotation',
+      cfi: 'epubcfi(/6/4!/4/2)',
+      note: 'a highlight',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const books: Book[] = [];
+    const file = new File(['content'], 'test.epub', { type: 'application/epub+zip' });
+    const importing = ingestFile(
+      { file, books, booknotes: [note] },
+      { appService: service, settings: {} as SystemSettings, isLoggedIn: false },
+    );
+
+    await expect(importing).rejects.toThrow('full');
+    expect(books).toHaveLength(0);
+  });
+
   it('does not copy a restored book file onto itself', async () => {
     const fs = service.getFs();
     const bookPath = `${BOOK_HASH}/Test Book.epub`;
@@ -167,6 +196,7 @@ describe('importBook config preservation (issue #5716)', () => {
       new File(['content'], 'Test Book.epub', { type: 'application/epub+zip' }),
     );
     fs.exists.mockImplementation(async (path: string) => path === bookPath);
+    fs.stats.mockResolvedValue({ size: 'content'.length });
 
     await service.importBook(`/data/Books/${bookPath}`, [], { overwrite: true });
 

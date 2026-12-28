@@ -4,6 +4,7 @@
 // `metadata[SYMBOL.CONTENT]` would silently return undefined — losing the book
 // description for OPDS 1.x feeds where it lives in <summary>.
 import { SYMBOL as FOLIATE_SYMBOL } from 'foliate-js/opds.js';
+import type { LanguageMap } from '@/utils/book';
 
 export const REL = {
   ACQ: 'http://opds-spec.org/acquisition',
@@ -29,8 +30,29 @@ export interface OPDSCatalog {
   icon?: string;
   username?: string;
   password?: string;
+  /**
+   * Bearer token from signing in through the catalog's OPDS Authentication
+   * Document (#8711). Kept on this device: it never syncs.
+   */
+  accessToken?: string;
   customHeaders?: Record<string, string>;
   autoDownload?: boolean;
+  /**
+   * Without autoDownload: count the entries that are new since the reader last
+   * opened the catalog, and download nothing (#9252).
+   */
+  showNew?: boolean;
+  /**
+   * With autoDownload: download an entry again when its `<updated>` date
+   * moves past the copy already downloaded (#8864).
+   */
+  redownloadUpdated?: boolean;
+  /**
+   * Accept a self-signed or mismatched TLS certificate from this catalog on
+   * native requests. Unset on catalogs saved before the option existed, which
+   * keep accepting them; see `allowsSelfSignedCert`.
+   */
+  allowSelfSignedCert?: boolean;
   /**
    * Stable cross-device identifier derived from the URL. Used as the
    * replica_id so two devices that import the same OPDS URL converge to a
@@ -82,12 +104,16 @@ export interface OPDSFeed {
   facets?: OPDSFacet[];
 }
 
+export type OPDSSeries = string | { name?: string | LanguageMap; position?: number };
+
 export interface OPDSPublication {
   metadata: {
     id?: string;
     updated?: string;
-    title?: string;
-    subtitle?: string;
+    /** OPDS 2.0's name for `updated`. */
+    modified?: string;
+    title?: string | LanguageMap;
+    subtitle?: string | LanguageMap;
     description?: string;
     content?: OPDSContent;
     author?: OPDSPerson[];
@@ -97,6 +123,7 @@ export interface OPDSPublication {
     language?: string | string[];
     identifier?: string;
     subject?: OPDSSubject[];
+    belongsTo?: { series?: OPDSSeries | OPDSSeries[] };
     rights?: string;
     [SYMBOL.CONTENT]?: OPDSContent;
   };
@@ -123,12 +150,12 @@ export interface OPDSBaseLink {
 }
 
 export interface OPDSPerson {
-  name?: string;
+  name?: string | LanguageMap;
   links: Array<{ href: string; type?: string }>;
 }
 
 export interface OPDSSubject {
-  name?: string;
+  name?: string | LanguageMap;
   code?: string;
   scheme?: string;
   links?: Array<{ href: string; type?: string }>;

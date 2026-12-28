@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { debounce } from '@/utils/debounce';
 
@@ -143,6 +144,20 @@ describe('debounce', () => {
     });
   });
 
+  describe('pending', () => {
+    it('is true only while a call is waiting to run', () => {
+      const debounced = debounce(vi.fn(), 100);
+      expect(debounced.pending()).toBe(false);
+      debounced();
+      expect(debounced.pending()).toBe(true);
+      vi.advanceTimersByTime(100);
+      expect(debounced.pending()).toBe(false);
+      debounced();
+      debounced.cancel();
+      expect(debounced.pending()).toBe(false);
+    });
+  });
+
   // -----------------------------------------------------------------------
   // Edge cases
   // -----------------------------------------------------------------------
@@ -185,6 +200,41 @@ describe('debounce', () => {
       debounced();
       vi.advanceTimersByTime(50);
       expect(fn).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('maxWait', () => {
+    it('runs the last call once maxWait has passed, although calls keep coming', () => {
+      const fn = vi.fn();
+      const debounced = debounce(fn, 100, { emitLast: true, maxWait: 250 });
+
+      debounced('t0');
+      vi.advanceTimersByTime(80);
+      debounced('t80');
+      vi.advanceTimersByTime(80);
+      debounced('t160');
+      vi.advanceTimersByTime(80);
+      debounced('t240');
+      expect(fn).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(10);
+      expect(fn).toHaveBeenCalledOnce();
+      expect(fn).toHaveBeenCalledWith('t240');
+      expect(debounced.pending()).toBe(false);
+    });
+
+    it('starts a new maxWait window after a call runs', () => {
+      const fn = vi.fn();
+      const debounced = debounce(fn, 100, { emitLast: true, maxWait: 250 });
+
+      debounced('a');
+      debounced.flush();
+      vi.advanceTimersByTime(300);
+      debounced('b');
+      vi.advanceTimersByTime(99);
+      expect(fn).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(1);
+      expect(fn).toHaveBeenLastCalledWith('b');
     });
   });
 });

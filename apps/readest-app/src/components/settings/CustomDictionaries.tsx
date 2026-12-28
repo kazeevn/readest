@@ -30,20 +30,24 @@ import { useFileSelector } from '@/hooks/useFileSelector';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
 import {
   ensureCustomTranslatorsLoaded,
-  getLLMTranslators,
   useCustomTranslatorStore,
 } from '@/store/customTranslatorStore';
-import { isCustomTranslatorAllowed } from '@/utils/access';
+import { isSelfHosted } from '@/utils/access';
 import { eventDispatcher } from '@/utils/event';
 import { evictProvider, isSystemDictionaryEnabled } from '@/services/dictionaries/registry';
-import { getContextTranslator } from '@/services/dictionaries/providers/contextProvider';
+import {
+  chooseContextService,
+  getAIService,
+  getAIServices,
+  READEST_CLOUD_AI,
+} from '@/services/dictionaries/providers/contextProvider';
 import { BUILTIN_PROVIDER_IDS } from '@/services/dictionaries/types';
 import {
-  clearRememberedLookupApp,
-  getRememberedLookupApp,
+  getLookupApps,
   isSystemDictionaryAvailable,
   isSystemDictionarySupported,
-  type RememberedLookupApp,
+  setLookupApp,
+  type LookupApp,
 } from '@/services/dictionaries/systemDictionary';
 import { queueDictionaryBinaryUpload } from '@/services/sync/replicaBinaryUpload';
 import type { ImportedDictionary, WebSearchEntry } from '@/services/dictionaries/types';
@@ -51,8 +55,17 @@ import {
   getBuiltinWebSearch,
   isValidUrlTemplate,
 } from '@/services/dictionaries/webSearchTemplates';
+import AIServices from './AIServices';
+import AIServicesRow from './AIServicesRow';
 import SubPageHeader from './SubPageHeader';
-import { BoxedList, SettingsRow, SettingsSelect, SettingsSwitchRow, Tips } from './primitives';
+import {
+  BoxedList,
+  SettingsInput,
+  SettingsRow,
+  SettingsSelect,
+  SettingsSwitchRow,
+  Tips,
+} from './primitives';
 
 /** Dictionary popup font-size multipliers, surfaced as percentages (#4443). */
 const FONT_SCALE_OPTIONS = [
@@ -118,6 +131,7 @@ const builtinLabel = (id: string, _: (key: string) => string): string => {
   if (id === BUILTIN_PROVIDER_IDS.wiktionary) return _('Wiktionary');
   if (id === BUILTIN_PROVIDER_IDS.wikipedia) return _('Wikipedia');
   if (id === BUILTIN_PROVIDER_IDS.context) return _('Context Dictionary');
+  if (id === BUILTIN_PROVIDER_IDS.xray) return _('X-Ray');
   if (id === BUILTIN_PROVIDER_IDS.systemDictionary) return _('System Dictionary');
   return id;
 };
@@ -275,7 +289,8 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
     setEnabled,
     setFontScale,
     setAutoPlayPronunciation,
-    setContextTranslatorId,
+    setSystemDictionaryFullscreen,
+    setContextOptions,
     addWebSearch,
     updateWebSearch,
     removeWebSearch,
@@ -284,20 +299,34 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
     markAvailableByContentId,
   } = useCustomDictionaryStore();
 
+  const [dictionariesLoaded, setDictionariesLoaded] = useState(false);
   useEffect(() => {
-    void loadCustomDictionaries(envConfig).catch(() => {});
+    void loadCustomDictionaries(envConfig)
+      .then((loaded) => setDictionariesLoaded(loaded))
+      .catch(() => {});
     ensureCustomTranslatorsLoaded(envConfig);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The context dictionary asks one of the user's OpenAI-compatible custom
-  // translators (#5544), which are a premium feature. Subscribing to the
-  // translators re-renders the row when one is added or removed.
+  // The Context Dictionary and X-Ray each ask an AI service: Readest Cloud's
+  // or, where the plan allows them, one of the user's own (#5544).
+  // Subscribing to the services re-renders the rows when one is added or
+  // removed.
   const { token } = useAuth();
   useCustomTranslatorStore((s) => s.translators);
-  const hasPremium = isCustomTranslatorAllowed(token);
-  const llmTranslators = getLLMTranslators();
-  const contextTranslator = hasPremium ? getContextTranslator() : undefined;
+  const [showAIServices, setShowAIServices] = useState(false);
+  const aiServices = getAIServices(token);
+  const ownServices = aiServices.filter((s) => s.id !== READEST_CLOUD_AI);
+  const contextService = getAIService('dictionary', token);
+  const xrayService = getAIService('xray', token);
+  const aiAvailable = aiServices.length > 0;
+  // Only the reader's own services take over from one another.
+  const canRetryXRay = xrayService?.id !== READEST_CLOUD_AI && ownServices.length > 1;
+  const prompts = useCustomTranslatorStore((s) => s.prompts).filter((p) => !p.deletedAt);
+  const contextPromptId =
+    settings.contextPromptId === 'custom' || prompts.some((p) => p.id === settings.contextPromptId)
+      ? settings.contextPromptId!
+      : 'default';
 
   const { selectFiles } = useFileSelector(appService, _);
   const [importing, setImporting] = useState(false);
@@ -305,28 +334,25 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
     stage: string;
     percentage: number;
   } | null>(null);
-  // Android only: the dictionary app remembered for the browser-excluding
-  // system-lookup chooser (issue #4559). Stays null on every other platform
-  // and whenever nothing has been remembered, so the reset row below only
-  // surfaces for the narrow case that can get "stuck" on one app.
-  const [rememberedLookupApp, setRememberedLookupApp] = useState<RememberedLookupApp | null>(null);
+  // Android only: the apps a system-dictionary lookup can go to (#4937).
+  const [lookupApps, setLookupApps] = useState<LookupApp[]>([]);
   useEffect(() => {
     if (!appService?.isAndroidApp) return;
     let cancelled = false;
-    void getRememberedLookupApp().then((app) => {
-      if (!cancelled) setRememberedLookupApp(app);
+    void getLookupApps().then((apps) => {
+      if (!cancelled) setLookupApps(apps);
     });
     return () => {
       cancelled = true;
     };
-  }, [appService]);
+  }, [appService?.isAndroidApp]);
   const handleFontScaleChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
     setFontScale(Number(e.target.value));
     await saveCustomDictionaries(envConfig);
   };
 
   const handleContextTranslatorChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
-    setContextTranslatorId(event.target.value);
+    chooseContextService(event.target.value);
     await saveCustomDictionaries(envConfig);
   };
 
@@ -335,14 +361,18 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
     await saveCustomDictionaries(envConfig);
   };
 
-  const handleResetLookupApp = async () => {
-    await clearRememberedLookupApp();
-    setRememberedLookupApp(null);
-    eventDispatcher.dispatch('toast', {
-      type: 'info',
-      message: _('Lookup app reset. The next lookup will ask again.'),
-      timeout: 4000,
-    });
+  const handleSaveLookupsChange = async (enabled: boolean) => {
+    useCustomDictionaryStore.getState().setSaveLookupsToVocabulary(enabled);
+    await saveCustomDictionaries(envConfig);
+  };
+
+  const lookupAppKey = (app: LookupApp) => `${app.packageName}/${app.className}`;
+  const selectedLookupApp = lookupApps.find((app) => app.selected);
+  const handleLookupAppChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const chosen = lookupApps.find((app) => lookupAppKey(app) === event.target.value) ?? null;
+    const previous = lookupApps;
+    setLookupApps((apps) => apps.map((app) => ({ ...app, selected: app === chosen })));
+    if (!(await setLookupApp(chosen))) setLookupApps(previous);
   };
   // Edit and Delete are mutually-exclusive row affordances. Toggling one on
   // turns the other off so the trailing column never shows two icons at once.
@@ -457,17 +487,17 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
         });
         continue;
       }
-      if (id === BUILTIN_PROVIDER_IDS.context) {
+      if (id === BUILTIN_PROVIDER_IDS.context || id === BUILTIN_PROVIDER_IDS.xray) {
         rows.push({
           id,
           label: builtinLabel(id, _),
           kind: 'builtin',
-          disabled: !contextTranslator,
-          reason: !hasPremium
-            ? _('Requires Readest Premium.')
-            : !contextTranslator
-              ? _('Add an OpenAI-compatible translator in Custom Translators to use it.')
-              : undefined,
+          disabled: !aiAvailable,
+          reason: aiAvailable
+            ? undefined
+            : isSelfHosted()
+              ? _('Add an OpenAI-compatible service in AI Services to use it.')
+              : _('Sign in to use it.'),
         });
         continue;
       }
@@ -770,6 +800,10 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
     rows.length > 0 &&
     (rows[0]?.id === dragOverId || rows[rows.length - 1]?.id === dragOverId);
 
+  if (showAIServices) {
+    return <AIServices parentLabel={_('Dictionaries')} onBack={() => setShowAIServices(false)} />;
+  }
+
   return (
     <div className='w-full'>
       <SubPageHeader
@@ -862,20 +896,205 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
         </div>
       </div>
 
-      {contextTranslator && (
+      {appService?.isIOSApp && (
+        <BoxedList className='mt-4' title={_('System Dictionary')}>
+          <SettingsSwitchRow
+            label={_('Fullscreen')}
+            checked={settings.systemDictionaryFullscreen ?? false}
+            disabled={!dictionariesLoaded}
+            onChange={() => {
+              setSystemDictionaryFullscreen(!settings.systemDictionaryFullscreen);
+              void saveCustomDictionaries(envConfig);
+            }}
+          />
+        </BoxedList>
+      )}
+
+      {appService?.isAndroidApp && lookupApps.length > 0 && (
+        <BoxedList className='mt-4' title={_('System Dictionary')}>
+          <SettingsRow label={_('Lookup App')}>
+            <SettingsSelect
+              ariaLabel={_('Lookup App')}
+              value={selectedLookupApp ? lookupAppKey(selectedLookupApp) : ''}
+              onChange={handleLookupAppChange}
+              options={[
+                { value: '', label: _('Default') },
+                ...lookupApps.map((app) => ({ value: lookupAppKey(app), label: app.label })),
+              ]}
+            />
+          </SettingsRow>
+        </BoxedList>
+      )}
+
+      <BoxedList className='mt-4' title={_('AI')}>
+        <AIServicesRow onOpen={() => setShowAIServices(true)} />
+      </BoxedList>
+
+      {aiAvailable && (
         <BoxedList
           className='mt-4'
           title={_('Context Dictionary')}
-          description={_(
-            'Explains the selected text as it is used in the passage, in your translation target language.',
-          )}
+          description={`${
+            contextService?.id !== READEST_CLOUD_AI
+              ? _(
+                  'Explains the selected text as it is used in the passage, in your translation target language.',
+                )
+              : _(
+                  'Explains the selected text as it is used in the passage, in your translation target language, using Readest Cloud AI.',
+                )
+          } ${_(
+            'Turn it on above to ask with every lookup, or add the Context Dictionary tool to the selection toolbar to ask only when you tap it.',
+          )}`}
         >
-          <SettingsRow label={_('AI Translator')}>
+          {contextService && ownServices.length > 0 && (
+            <SettingsRow label={_('AI Service')}>
+              <SettingsSelect
+                value={contextService.id}
+                onChange={handleContextTranslatorChange}
+                options={aiServices.map((t) => ({ value: t.id, label: t.name }))}
+                ariaLabel={_('AI Service')}
+              />
+            </SettingsRow>
+          )}
+          <SettingsRow label={_('Prompt')}>
             <SettingsSelect
-              value={contextTranslator.id}
-              onChange={handleContextTranslatorChange}
-              options={llmTranslators.map((t) => ({ value: t.id, label: t.name }))}
-              ariaLabel={_('AI Translator')}
+              value={contextPromptId}
+              onChange={(event) => {
+                setContextOptions({ contextPromptId: event.target.value });
+                void saveCustomDictionaries(envConfig);
+              }}
+              options={[
+                { value: 'default', label: _('Default') },
+                ...prompts.map((p) => ({ value: p.id, label: p.name })),
+                { value: 'custom', label: _('Custom Instructions') },
+              ]}
+              ariaLabel={_('Prompt')}
+            />
+          </SettingsRow>
+          {contextPromptId === 'custom' && (
+            <div className='space-y-2 py-3 pe-4'>
+              <label htmlFor='context-dictionary-instructions' className='block font-medium'>
+                {_('Dictionary Instructions')}
+              </label>
+              <textarea
+                id='context-dictionary-instructions'
+                className='textarea eink-bordered border-base-300 bg-base-100 w-full rounded-lg border text-sm'
+                rows={7}
+                value={settings.contextSystemPrompt ?? ''}
+                placeholder={_(
+                  'Explain the selected text in {{targetLang}}. Focus on historical context and word origins. Skip examples and synonyms.',
+                )}
+                onChange={(event) => {
+                  setContextOptions({ contextSystemPrompt: event.target.value });
+                  void saveCustomDictionaries(envConfig);
+                }}
+              />
+              <p className='text-base-content/65 text-[0.8em] leading-relaxed'>
+                {_(
+                  'The selected text, surrounding passage, book title, and author are included automatically. Leave blank to use the default prompt.',
+                )}
+              </p>
+              <p className='text-base-content/65 break-words text-[0.8em] leading-relaxed'>
+                {_('Variables:')}{' '}
+                <code>{'{{sourceLang}}, {{targetLang}}, {{bookTitle}}, {{bookAuthor}}'}</code>
+              </p>
+            </div>
+          )}
+          <SettingsRow label={_('Maximum Output Tokens')}>
+            <SettingsInput
+              type='number'
+              min={1}
+              step={1}
+              aria-label={_('Maximum Output Tokens')}
+              placeholder={_('Provider Default')}
+              value={settings.contextMaxOutputTokens || ''}
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                if (!event.target.value || (Number.isSafeInteger(value) && value > 0)) {
+                  setContextOptions({ contextMaxOutputTokens: value });
+                  void saveCustomDictionaries(envConfig);
+                }
+              }}
+            />
+          </SettingsRow>
+        </BoxedList>
+      )}
+
+      {aiAvailable && (
+        <BoxedList
+          className='mt-4'
+          title={_('X-Ray')}
+          description={`${
+            xrayService?.id !== READEST_CLOUD_AI
+              ? _(
+                  'Collects the characters, places and events you have read about, without spoilers, using your AI service.',
+                )
+              : _(
+                  'Collects the characters, places and events you have read about, without spoilers, using Readest Cloud AI.',
+                )
+          } ${_(
+            'Turn it on above to show it with every lookup, or add the X-Ray tool to the selection toolbar to show it only when you tap it.',
+          )}${
+            canRetryXRay
+              ? ` ${_('Retrying sends book text to your other AI services, which may charge for it.')}`
+              : ''
+          }`}
+        >
+          {xrayService && ownServices.length > 0 && (
+            <SettingsRow label={_('AI Service')}>
+              <SettingsSelect
+                value={xrayService.id}
+                onChange={(event) => {
+                  setContextOptions({ xrayTranslatorId: event.target.value });
+                  void saveCustomDictionaries(envConfig);
+                }}
+                options={aiServices.map((t) => ({ value: t.id, label: t.name }))}
+                ariaLabel={`${_('X-Ray')}: ${_('AI Service')}`}
+              />
+            </SettingsRow>
+          )}
+          {canRetryXRay && (
+            <SettingsSwitchRow
+              label={_('Retry with Other AI Services')}
+              checked={settings.xrayFallback ?? false}
+              onChange={() => {
+                setContextOptions({ xrayFallback: !settings.xrayFallback });
+                void saveCustomDictionaries(envConfig);
+              }}
+            />
+          )}
+          <SettingsSwitchRow
+            label={_('Update While Reading')}
+            checked={settings.xrayAutoUpdate ?? false}
+            onChange={() => {
+              setContextOptions({ xrayAutoUpdate: !settings.xrayAutoUpdate });
+              void saveCustomDictionaries(envConfig);
+            }}
+          />
+          <SettingsSwitchRow
+            label={_('Underline Names in the Text')}
+            description={_('Tap one to see its X-Ray.')}
+            checked={settings.xrayInline ?? false}
+            onChange={() => {
+              setContextOptions({ xrayInline: !settings.xrayInline });
+              void saveCustomDictionaries(envConfig);
+            }}
+          />
+          <SettingsRow label={_('Maximum Output Tokens')}>
+            <SettingsInput
+              type='number'
+              min={1}
+              step={1}
+              aria-label={`${_('X-Ray')}: ${_('Maximum Output Tokens')}`}
+              placeholder={_('Provider Default')}
+              value={settings.xrayMaxOutputTokens || ''}
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                if (!event.target.value || (Number.isSafeInteger(value) && value > 0)) {
+                  setContextOptions({ xrayMaxOutputTokens: value });
+                  void saveCustomDictionaries(envConfig);
+                }
+              }}
             />
           </SettingsRow>
         </BoxedList>
@@ -907,6 +1126,18 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
           label={_('Auto-play Pronunciation')}
           checked={settings.autoPlayPronunciation ?? false}
           onChange={() => void handleAutoPlayPronunciationChange(!settings.autoPlayPronunciation)}
+        />
+      </BoxedList>
+
+      <BoxedList
+        className='mt-4'
+        title={_('Vocabulary')}
+        description={_('Keeps each looked-up word with its sentence for review and export.')}
+      >
+        <SettingsSwitchRow
+          label={_('Save Looked-up Words')}
+          checked={settings.saveLookupsToVocabulary ?? true}
+          onChange={() => void handleSaveLookupsChange(!(settings.saveLookupsToVocabulary ?? true))}
         />
       </BoxedList>
 
@@ -986,33 +1217,6 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
         </button>
       </div>
 
-      {/* Reset the remembered system-lookup app. Only rendered on Android
-          when a dictionary has actually been remembered from the
-          browser-excluding chooser (issue #4559), so the user can switch
-          to another installed dictionary without uninstalling. */}
-      {rememberedLookupApp && (
-        <div
-          className={clsx(
-            'eink-bordered mt-4 flex items-center justify-between gap-3',
-            'border-base-200 bg-base-100 rounded-lg border px-4 py-3',
-          )}
-        >
-          <div className='min-w-0'>
-            <div className='text-base-content text-sm font-medium'>{_('System Lookup App')}</div>
-            <div className='text-base-content/60 line-clamp-1 text-xs'>
-              {rememberedLookupApp.label}
-            </div>
-          </div>
-          <button
-            type='button'
-            onClick={handleResetLookupApp}
-            className='btn btn-ghost btn-sm eink-bordered shrink-0'
-          >
-            {_('Reset')}
-          </button>
-        </div>
-      )}
-
       <Tips className='mt-4'>
         <li>{_('StarDict bundles need .ifo, .idx, and .dict.dz files (.syn optional).')}</li>
         <li>{_('MDict bundles use .mdx files; companion .mdd and .css files are optional.')}</li>
@@ -1046,7 +1250,8 @@ const CustomDictionaries: React.FC<CustomDictionariesProps> = ({ onBack }) => {
                 <span className='text-sm text-sm'>{_('URL Template')}</span>
                 <input
                   type='url'
-                  className='input input-sm w-full'
+                  dir='ltr'
+                  className='input input-sm w-full rtl:text-right'
                   value={webModal.urlTemplate}
                   placeholder='https://www.google.com/search?q=%WORD%'
                   onChange={(e) =>

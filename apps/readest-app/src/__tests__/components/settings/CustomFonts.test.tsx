@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 
@@ -6,29 +7,46 @@ import { render, cleanup, fireEvent, screen, waitFor } from '@testing-library/re
  * the cloud is listed as a cloud-only card until the user taps it.
  */
 
+const { env, selectFiles } = vi.hoisted(() => ({
+  env: { appService: {} as Record<string, unknown>, envConfig: {} as Record<string, unknown> },
+  selectFiles: vi.fn(),
+}));
+
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (s: string) => s,
 }));
 vi.mock('@/context/EnvContext', () => ({
-  useEnv: () => ({ appService: {}, envConfig: {} }),
+  useEnv: () => env,
 }));
 vi.mock('@/hooks/useFileSelector', () => ({
-  useFileSelector: () => ({ selectFiles: vi.fn() }),
+  useFileSelector: () => ({ selectFiles }),
 }));
-vi.mock('@/helpers/settings', () => ({
+vi.mock('@/helpers/settings', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/helpers/settings')>()),
   saveViewSettings: vi.fn(),
 }));
 vi.mock('@/services/sync/replicaBinaryUpload', () => ({
   queueReplicaBinaryUpload: vi.fn(),
   queueReplicaBinaryDownload: vi.fn(async () => 'transfer-1'),
+  queueReplicaBinaryDelete: vi.fn(),
+}));
+vi.mock('@/services/sync/file/runLibrarySync', () => ({
+  runFileFontDownload: vi.fn(async () => false),
+}));
+vi.mock('@/services/sync/replicaPublish', () => ({
+  publishReplicaUpsert: vi.fn(),
+  publishReplicaDelete: vi.fn(),
 }));
 
 import CustomFonts from '@/components/settings/CustomFonts';
+import DialogMenu from '@/components/settings/DialogMenu';
 import { useCustomFontStore } from '@/store/customFontStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useTransferStore } from '@/store/transferStore';
 import { saveViewSettings } from '@/helpers/settings';
 import { queueReplicaBinaryDownload } from '@/services/sync/replicaBinaryUpload';
+import { runFileFontDownload } from '@/services/sync/file/runLibrarySync';
+import { eventDispatcher } from '@/utils/event';
 import type { CustomFont } from '@/styles/fonts';
 import type { SystemSettings } from '@/types/settings';
 
@@ -54,7 +72,10 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.clearAllMocks();
+  env.appService = {};
+  env.envConfig = {};
 });
 
 describe('CustomFonts download on demand', () => {
@@ -89,6 +110,187 @@ describe('CustomFonts download on demand', () => {
     expect(screen.queryByRole('img', { name: 'Download from Cloud' })).toBeNull();
   });
 
+  it('downloads from a file sync backend before Readest Cloud (#7793)', async () => {
+    vi.mocked(runFileFontDownload).mockResolvedValueOnce(true);
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(saveViewSettings).toHaveBeenCalled());
+    expect(runFileFontDownload).toHaveBeenCalledWith(
+      env.envConfig,
+      expect.objectContaining({ contentId: 'hash-regular' }),
+    );
+    expect(queueReplicaBinaryDownload).not.toHaveBeenCalled();
+  });
+
+  it('prefers Readest Cloud over a backend with Sync Custom Fonts off (#7965)', async () => {
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(saveViewSettings).toHaveBeenCalled());
+    expect(queueReplicaBinaryDownload).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(runFileFontDownload).mock.calls.map(([, , off]) => off)).toEqual([undefined]);
+  });
+
+  it('fetches a listed font from a backend with Sync Custom Fonts off when nothing else can (#7965)', async () => {
+    vi.mocked(runFileFontDownload).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    vi.mocked(queueReplicaBinaryDownload).mockResolvedValueOnce(null);
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(saveViewSettings).toHaveBeenCalled());
+    expect(vi.mocked(runFileFontDownload).mock.calls.map(([, , off]) => off)).toEqual([
+      undefined,
+      true,
+    ]);
+  });
+
+  it('shows progress while a file sync backend downloads the family', async () => {
+    vi.mocked(runFileFontDownload).mockReturnValueOnce(new Promise(() => {}));
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() =>
+      expect(screen.getByRole('status', { name: 'Downloading…' })).not.toBeNull(),
+    );
+  });
+
+  it('keeps a later pick when an earlier family finishes downloading', async () => {
+    let finishDownload: (done: boolean) => void = () => {};
+    vi.mocked(runFileFontDownload).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishDownload = resolve;
+      }),
+    );
+    const lora = cloudFont({ id: 'lora', contentId: 'hash-lora', name: 'Lora', family: 'Lora' });
+    useCustomFontStore.setState({ fonts: [cloudFont(), { ...lora, unavailable: undefined }] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+    fireEvent.click(screen.getByText('Lora'));
+    finishDownload(true);
+
+    await waitFor(() => expect(screen.queryByRole('status', { name: 'Downloading…' })).toBeNull());
+    expect(vi.mocked(saveViewSettings).mock.calls.map(([, , , family]) => family)).toEqual([
+      'Lora',
+    ]);
+  });
+
+  it('keeps the spinner while a repeated pick of the family still downloads', async () => {
+    let failFirst: (done: boolean) => void = () => {};
+    vi.mocked(runFileFontDownload)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          failFirst = resolve;
+        }),
+      )
+      .mockReturnValueOnce(new Promise(() => {}));
+    vi.mocked(queueReplicaBinaryDownload).mockResolvedValueOnce(null);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+    fireEvent.click(screen.getByText('Inter'));
+    failFirst(false);
+
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith('toast', expect.anything()));
+    expect(screen.queryByRole('status', { name: 'Downloading…' })).not.toBeNull();
+  });
+
+  // Issue #9441: the user's own copy of a font that is also listed from another
+  // device can be a different file, so the listed one stays next to it.
+  it('uses a face that is on this device instead of downloading its cloud copy', () => {
+    const face = { style: 'normal', weight: 400 };
+    const imported = cloudFont({
+      ...face,
+      id: 'imported',
+      contentId: 'hash-imported',
+      variable: false,
+      unavailable: undefined,
+    });
+    useCustomFontStore.setState({ fonts: [cloudFont(face), imported] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    expect(screen.queryByRole('img', { name: 'Download from Cloud' })).toBeNull();
+    fireEvent.click(screen.getByText('Inter'));
+    expect(runFileFontDownload).not.toHaveBeenCalled();
+    expect(queueReplicaBinaryDownload).not.toHaveBeenCalled();
+    expect(saveViewSettings).toHaveBeenCalledWith({}, '', 'sansSerifFont', 'Inter');
+  });
+
+  it('still downloads a missing weight that has the same name as one on this device', async () => {
+    // A font with Chinese style names is named by its family alone, so every
+    // weight has the same name.
+    const face = { name: '思源宋体', family: '思源宋体', style: 'normal' };
+    const regular = cloudFont({ ...face, weight: 400, variable: false, unavailable: undefined });
+    const bold = cloudFont({ ...face, id: 'bold', contentId: 'hash-bold', weight: 700 });
+    useCustomFontStore.setState({ fonts: [regular, bold] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('思源宋体'));
+
+    await waitFor(() => expect(saveViewSettings).toHaveBeenCalled());
+    expect(vi.mocked(queueReplicaBinaryDownload).mock.calls.map(([, f]) => f.contentId)).toEqual([
+      'hash-bold',
+    ]);
+  });
+
+  it('downloads the cloud copy when the local file cannot be opened', async () => {
+    const broken = cloudFont({
+      id: 'imported',
+      contentId: 'hash-imported',
+      unavailable: undefined,
+      error: 'No such file or directory (os error 2)',
+    });
+    vi.mocked(queueReplicaBinaryDownload).mockResolvedValueOnce(null);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    useCustomFontStore.setState({ fonts: [cloudFont(), broken] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith('toast', expect.anything()));
+    expect(vi.mocked(queueReplicaBinaryDownload).mock.calls.map(([, f]) => f.contentId)).toEqual([
+      'hash-regular',
+    ]);
+    expect(saveViewSettings).not.toHaveBeenCalled();
+  });
+
+  it('selects a family that is partly on this device when the rest cannot be downloaded', async () => {
+    vi.mocked(queueReplicaBinaryDownload).mockResolvedValueOnce(null);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    const bold = cloudFont({ id: 'inter-bold', contentId: 'hash-bold', name: 'Inter Bold' });
+    useCustomFontStore.setState({ fonts: [cloudFont({ unavailable: undefined }), bold] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(saveViewSettings).toHaveBeenCalled());
+    expect(saveViewSettings).toHaveBeenCalledWith({}, '', 'sansSerifFont', 'Inter');
+    expect(dispatch).toHaveBeenCalledWith('toast', { type: 'error', message: 'Download failed' });
+  });
+
+  it('does not select a family with no face on this device when its download fails', async () => {
+    vi.mocked(queueReplicaBinaryDownload).mockResolvedValueOnce(null);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    useCustomFontStore.setState({ fonts: [cloudFont()] });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Inter'));
+
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith('toast', expect.anything()));
+    expect(saveViewSettings).not.toHaveBeenCalled();
+  });
+
   it('does not download a family that is already on this device', () => {
     useCustomFontStore.setState({ fonts: [cloudFont({ unavailable: undefined })] });
     render(<CustomFonts bookKey='' onBack={vi.fn()} />);
@@ -97,5 +299,130 @@ describe('CustomFonts download on demand', () => {
     fireEvent.click(screen.getByText('Inter'));
     expect(queueReplicaBinaryDownload).not.toHaveBeenCalled();
     expect(saveViewSettings).toHaveBeenCalledWith({}, '', 'sansSerifFont', 'Inter');
+  });
+});
+
+describe('CustomFonts import', () => {
+  // Issue #7671: a replica pull starts by reloading the font store from
+  // settings. Window focus triggers one, and closing the file picker
+  // focuses the window, so a pull can land while a multi-file import is
+  // still running. Fonts added before it must already be in settings, or
+  // the reload drops them: their files and cloud copies stay behind, and
+  // deleting the family later leaves them there.
+  it('keeps every imported font when a sync pull reloads the store mid-import', async () => {
+    const files = ['OpenDyslexic-Bold.otf', 'OpenDyslexic-Regular.otf'];
+    const appService = {
+      importFont: vi.fn(async (file: string) => {
+        if (file === files[1]) {
+          await useCustomFontStore.getState().loadCustomFonts(env.envConfig as never);
+        }
+        const name = file.replace(/^OpenDyslexic-|\.otf$/g, '');
+        return {
+          path: `${name}/${file}`,
+          bundleDir: name,
+          contentId: `hash-${name}`,
+          byteSize: 4,
+          name: `OpenDyslexic ${name}`,
+          family: 'OpenDyslexic',
+          style: 'normal',
+          weight: name === 'Bold' ? 700 : 400,
+          variable: false,
+        };
+      }),
+      openFile: vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(4) })),
+      saveSettings: vi.fn(async () => {}),
+    };
+    env.appService = appService;
+    env.envConfig = { getAppService: async () => appService };
+    useSettingsStore.setState({
+      settings: {
+        globalViewSettings: { defaultFont: 'Sans-serif', serifFont: '', sansSerifFont: '' },
+        customFonts: [],
+      } as unknown as SystemSettings,
+    });
+    useCustomFontStore.setState({ fonts: [] });
+    selectFiles.mockResolvedValue({ files: files.map((path) => ({ path })) });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+
+    fireEvent.click(screen.getByText('Import Font'));
+
+    await waitFor(() => expect(appService.importFont).toHaveBeenCalledTimes(2));
+    const expected = ['OpenDyslexic Bold', 'OpenDyslexic Regular'];
+    await waitFor(() =>
+      expect(useSettingsStore.getState().settings.customFonts?.map((f) => f.name)).toEqual(
+        expected,
+      ),
+    );
+    expect(useCustomFontStore.getState().fonts.map((f) => f.name)).toEqual(expected);
+  });
+});
+
+describe('CustomFonts folders', () => {
+  const folder = '/home/me/Fonts';
+  const saveSettings = vi.fn(async () => {});
+  const folders = () => useSettingsStore.getState().settings.fontFolders;
+
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    env.appService = { selectDirectory: vi.fn(async () => folder), saveSettings };
+    env.envConfig = { getAppService: async () => env.appService };
+    useCustomFontStore.setState({ fonts: [], folderFonts: {} });
+  });
+
+  it('adds a folder once', async () => {
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+    fireEvent.click(screen.getByText('Add Font Folder'));
+    await waitFor(() => expect(folders()).toEqual([folder]));
+    expect(await screen.findByText(folder)).not.toBeNull();
+    // Not read yet.
+    expect(screen.getByText('Loading…')).not.toBeNull();
+
+    fireEvent.click(screen.getByText('Add Font Folder'));
+    await waitFor(() => expect(env.appService['selectDirectory']).toHaveBeenCalledTimes(2));
+    expect(folders()).toEqual([folder]);
+    expect(saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the folders when the picker is cancelled', async () => {
+    env.appService['selectDirectory'] = vi.fn(async () => null);
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+    fireEvent.click(screen.getByText('Add Font Folder'));
+    await waitFor(() => expect(env.appService['selectDirectory']).toHaveBeenCalled());
+    expect(folders()).toBeUndefined();
+    expect(screen.queryByText('Font Folders')).toBeNull();
+  });
+
+  it('says which folder it cannot read, and removes a folder', async () => {
+    useSettingsStore.getState().settings.fontFolders = [folder, '/Volumes/USB'];
+    useCustomFontStore.setState({ folderFonts: { [folder]: [], '/Volumes/USB': null } });
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+    expect(screen.getByText('{{count}} files')).not.toBeNull();
+    expect(screen.getByText('Unavailable')).not.toBeNull();
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[1]!);
+    await waitFor(() => expect(folders()).toEqual([folder]));
+    expect(screen.queryByText('Unavailable')).toBeNull();
+  });
+
+  it('is not offered on the web', () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'web');
+    render(<CustomFonts bookKey='' onBack={vi.fn()} />);
+    expect(screen.queryByText('Add Font Folder')).toBeNull();
+  });
+
+  it('Clear Custom Fonts lets go of the folders and deletes only imported fonts', async () => {
+    const imported = cloudFont({ unavailable: undefined });
+    const deleteFont = vi.fn();
+    env.appService['deleteFont'] = deleteFont;
+    useSettingsStore.getState().settings.fontFolders = [folder];
+    useCustomFontStore.setState({
+      fonts: [imported],
+      folderFonts: { [folder]: [{ id: 'a', name: 'A', path: folder + '/A.ttf', loaded: true }] },
+    });
+    render(<DialogMenu bookKey='' activePanel='Font' onReset={vi.fn()} />);
+    fireEvent.click(screen.getByText('Clear Custom Fonts'));
+    await waitFor(() => expect(folders()).toEqual([]));
+    await waitFor(() => expect(deleteFont).toHaveBeenCalled());
+    expect(deleteFont.mock.calls).toEqual([[imported]]);
   });
 });

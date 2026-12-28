@@ -6,7 +6,11 @@ import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSettingsStore } from '@/store/settingsStore';
 import { eventDispatcher } from '@/utils/event';
+import { MdCloudSync } from 'react-icons/md';
 import { BookOrbitClient } from '@/services/bookorbit/BookOrbitClient';
+import type { BookOrbitLibrary } from '@/services/bookorbit/client';
+import { createBookOrbitClient } from '@/services/bookorbit/createClient';
+import { removeBookOrbitLibraryBooks } from '@/services/bookorbit/librarySync';
 import { KOSyncStrategy } from '@/types/settings';
 import { debounce } from '@/utils/debounce';
 import { getOSPlatform } from '@/utils/misc';
@@ -24,6 +28,8 @@ import {
   SettingsSwitchRow,
   Tips,
 } from '../primitives';
+import { allowsSelfSignedCert } from '@/utils/tls';
+import SelfSignedCertSwitch from './SelfSignedCertSwitch';
 
 interface BookOrbitFormProps {
   onBack: () => void;
@@ -39,6 +45,7 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
   const [url, setUrl] = useState(settings.bookorbit.serverUrl || '');
   const [username, setUsername] = useState(settings.bookorbit.username || '');
   const [password, setPassword] = useState('');
+  const [apiKey, setApiKey] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
   const [deviceName, setDeviceName] = useState('');
   const [osName, setOsName] = useState('');
@@ -46,6 +53,12 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
     formatCustomHeadersInput(settings.bookorbit.customHeaders),
   );
   const [headerError, setHeaderError] = useState('');
+  // A connection accepts self-signed certificates unless the user turns it off.
+  const [allowSelfSignedCert, setAllowSelfSignedCert] = useState(
+    allowsSelfSignedCert(settings.bookorbit),
+  );
+  const [libraries, setLibraries] = useState<BookOrbitLibrary[] | null>(null);
+  const [libError, setLibError] = useState('');
 
   useEffect(() => {
     const formatOsName = (name: string): string => {
@@ -76,6 +89,27 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
   }, [settings.bookorbit.deviceName, osName]);
 
   const isConfigured = useMemo(() => !!settings.bookorbit.userkey, [settings.bookorbit.userkey]);
+  const hasRestAuth = Boolean(settings.bookorbit.password || settings.bookorbit.apiKey);
+
+  useEffect(() => {
+    if (!isConfigured || !settings.bookorbit.syncLibrary || !hasRestAuth) return;
+    let cancelled = false;
+    setLibError('');
+    const client = createBookOrbitClient();
+    if (!client) return;
+    client
+      .getLibraries()
+      .then((libs) => {
+        if (!cancelled) setLibraries(libs);
+      })
+      .catch(() => {
+        if (!cancelled) setLibError(_('Failed to load libraries from the server.'));
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isConfigured, settings.bookorbit.syncLibrary, settings.bookorbit.serverUrl, hasRestAuth]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const debouncedSaveDeviceName = useCallback(
@@ -130,14 +164,18 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
     }
     setHeaderError('');
     setIsConnecting(true);
+    const key = apiKey.trim();
     const config = {
       ...settings.bookorbit,
       serverUrl: url,
       username,
       userkey: md5(password),
-      password,
+      // With an API key the audiobook API needs no password, so none is kept.
+      password: key ? '' : password,
+      apiKey: key,
       deviceName,
       customHeaders: hasCustomHeaders(parsedHeaders.headers) ? parsedHeaders.headers : undefined,
+      allowSelfSignedCert,
       enabled: true,
     };
     const client = new BookOrbitClient(config);
@@ -158,16 +196,52 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
     }
     setIsConnecting(false);
     setPassword('');
+    setApiKey('');
   };
 
   const handleDisconnect = async () => {
-    const bookorbit = { ...settings.bookorbit, userkey: '', password: '', enabled: false };
+    const bookorbit = {
+      ...settings.bookorbit,
+      userkey: '',
+      password: '',
+      apiKey: '',
+      enabled: false,
+      syncLibrary: false,
+      libraryIds: undefined,
+      lastLibrarySyncAt: undefined,
+    };
     const newSettings = { ...settings, bookorbit };
     setSettings(newSettings);
     await saveSettings(envConfig, newSettings);
+    if (appService) await removeBookOrbitLibraryBooks(appService);
+    setLibraries(null);
     setUsername('');
     setHeaderError('');
     eventDispatcher.dispatch('toast', { message: _('Disconnected'), type: 'info' });
+  };
+
+  const handleToggleSyncLibrary = async () => {
+    const nextEnabled = !settings.bookorbit.syncLibrary;
+    const bookorbit = { ...settings.bookorbit, syncLibrary: nextEnabled };
+    const newSettings = { ...settings, bookorbit };
+    setSettings(newSettings);
+    await saveSettings(envConfig, newSettings);
+    if (nextEnabled) {
+      void eventDispatcher.dispatch('sync-bookorbit-library', {});
+    } else if (appService) {
+      await removeBookOrbitLibraryBooks(appService);
+    }
+  };
+
+  const handleToggleLibraryId = async (libraryId: number) => {
+    if (!libraries) return;
+    const current = settings.bookorbit.libraryIds ?? libraries.map((lib) => lib.id);
+    const next = current.includes(libraryId)
+      ? current.filter((id) => id !== libraryId)
+      : [...current, libraryId];
+    const newSettings = { ...settings, bookorbit: { ...settings.bookorbit, libraryIds: next } };
+    setSettings(newSettings);
+    await saveSettings(envConfig, newSettings);
   };
 
   const handleToggleEnabled = async () => {
@@ -179,6 +253,16 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
 
   const handleToggleField = (field: BookOrbitToggleField) => async () => {
     const bookorbit = { ...settings.bookorbit, [field]: !settings.bookorbit[field] };
+    const newSettings = { ...settings, bookorbit };
+    setSettings(newSettings);
+    await saveSettings(envConfig, newSettings);
+  };
+
+  const handleToggleSelfSignedCert = async () => {
+    const bookorbit = {
+      ...settings.bookorbit,
+      allowSelfSignedCert: !allowsSelfSignedCert(settings.bookorbit),
+    };
     const newSettings = { ...settings, bookorbit };
     setSettings(newSettings);
     await saveSettings(envConfig, newSettings);
@@ -261,16 +345,77 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
               checked={settings.bookorbit.syncBookStates}
               onChange={handleToggleField('syncBookStates')}
             />
+            {hasRestAuth && (
+              <SettingsSwitchRow
+                label={_('Libraries to Sync')}
+                checked={!!settings.bookorbit.syncLibrary}
+                onChange={handleToggleSyncLibrary}
+              />
+            )}
             <SettingsRow label={_('Device Name')} className='-me-2'>
               <input
                 type='text'
                 placeholder={osName ? `Readest (${osName})` : 'Readest'}
-                className='input h-9 max-w-[60%] rounded-md border-0! bg-transparent! pe-3! ps-2! text-end text-sm hover:bg-transparent! focus:border-0! focus:bg-transparent! focus:shadow-none! focus:outline-hidden! focus:ring-0!'
+                className='input settings-content h-9 max-w-[60%] rounded-md border-0! bg-transparent! pe-3! ps-2! text-end hover:bg-transparent! focus:border-0! focus:bg-transparent! focus:shadow-none! focus:outline-hidden! focus:ring-0!'
                 value={deviceName}
                 onChange={handleDeviceNameChange}
               />
             </SettingsRow>
           </BoxedList>
+
+          {hasRestAuth && settings.bookorbit.syncLibrary && (
+            <div className='space-y-2'>
+              <div className='flex items-center justify-between'>
+                <SectionTitle>{_('Libraries to Sync')}</SectionTitle>
+                <button
+                  type='button'
+                  onClick={() => void eventDispatcher.dispatch('sync-bookorbit-library', {})}
+                  className='btn btn-ghost btn-sm h-8 min-h-8 gap-1.5'
+                >
+                  <MdCloudSync className='h-4 w-4' />
+                  {_('Sync Now')}
+                </button>
+              </div>
+              <p className='text-base-content/65 px-4 text-[0.85em]'>
+                {settings.bookorbit.lastLibrarySyncAt
+                  ? _('Last synced {{time}}', {
+                      time: new Date(settings.bookorbit.lastLibrarySyncAt).toLocaleString(),
+                    })
+                  : _('Never synced')}
+              </p>
+              {libError ? (
+                <p className='text-error px-4 text-[0.85em]'>{libError}</p>
+              ) : libraries === null ? (
+                <div className='flex justify-center py-4'>
+                  <span className='loading loading-spinner loading-sm' />
+                </div>
+              ) : libraries.length === 0 ? (
+                <p className='text-base-content/65 px-4 text-[0.85em]'>
+                  {_('No book libraries found on this server.')}
+                </p>
+              ) : (
+                <BoxedList>
+                  {libraries.map((library) => {
+                    const selected =
+                      settings.bookorbit.libraryIds ?? libraries.map((lib) => lib.id);
+                    return (
+                      <SettingsSwitchRow
+                        key={library.id}
+                        label={library.name}
+                        checked={selected.includes(library.id)}
+                        onChange={() => void handleToggleLibraryId(library.id)}
+                      />
+                    );
+                  })}
+                </BoxedList>
+              )}
+            </div>
+          )}
+
+          <SelfSignedCertSwitch
+            checked={allowsSelfSignedCert(settings.bookorbit)}
+            onChange={handleToggleSelfSignedCert}
+          />
 
           <div className='space-y-1.5'>
             <SectionTitle as='label' htmlFor='bookorbit-custom-headers' className='block'>
@@ -331,12 +476,18 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
                 id='bookorbit-server-url'
                 type='text'
                 placeholder='https://books.example.com'
-                className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                dir='ltr'
+                className='input eink-bordered settings-content h-11 w-full focus:outline-hidden rtl:text-right'
                 spellCheck='false'
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
               />
             </div>
+
+            <SelfSignedCertSwitch
+              checked={allowSelfSignedCert}
+              onChange={() => setAllowSelfSignedCert(!allowSelfSignedCert)}
+            />
 
             <div className='space-y-1.5'>
               <SectionTitle as='label' htmlFor='bookorbit-username' className='block'>
@@ -346,7 +497,7 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
                 id='bookorbit-username'
                 type='text'
                 placeholder={_('Your Username')}
-                className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
                 spellCheck='false'
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -362,10 +513,26 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
                 id='bookorbit-password'
                 type='password'
                 placeholder={_('Your Password')}
-                className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 autoComplete='current-password'
+              />
+            </div>
+
+            <div className='space-y-1.5'>
+              <SectionTitle as='label' htmlFor='bookorbit-api-key' className='block'>
+                {_('API Key (optional)')}
+              </SectionTitle>
+              <input
+                id='bookorbit-api-key'
+                type='password'
+                placeholder='bok_…'
+                className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
+                spellCheck='false'
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                autoComplete='off'
               />
             </div>
 
@@ -402,6 +569,11 @@ const BookOrbitForm: React.FC<BookOrbitFormProps> = ({ onBack }) => {
               <li>
                 {_(
                   'Create KOReader credentials in BookOrbit under Settings > Integrations > KOReader, then enter them here with your server address.',
+                )}
+              </li>
+              <li>
+                {_(
+                  'On BookOrbit 3.8.0 or later, an API key from Settings > Account > API keys streams audiobooks without your account password. Choose Read and write so your listening position syncs.',
                 )}
               </li>
             </Tips>

@@ -21,6 +21,73 @@ const DOCTYPE_XHTML11 = `<!DOCTYPE html PUBLIC
 const RLM_HALF_SPACE_REGEX =
   /([\u0600-\u065F\u066A-\u06EF\u06FA-\u06FF\uFB50-\uFDFF\uFE70-\uFEFC])(\u200F+)(?=[\u0600-\u065F\u066A-\u06EF\u06FA-\u06FF\uFB50-\uFDFF\uFE70-\uFEFC])/gu;
 
+// DOMPurify's default URI allowlist plus the blob: and data: URLs that book
+// resources are loaded from.
+const BOOK_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
+// Without data:, DOMPurify keeps data: URLs only on media tags (img, SVG image,
+// source, ...), so a data: link can't navigate the app window.
+const FRAGMENT_URI_REGEXP =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
+// Outlined lettering and SVG math draw each glyph as a <use> instance of a
+// path in the same document. DOMPurify drops every <use> because one can load
+// another document, so keep a <use> only when all its references are
+// fragments of this document. Runs on DOMPurify's inert output, before render.
+const removeNonLocalUses = (root: Element) => {
+  for (const use of root.querySelectorAll('use')) {
+    const references = [
+      use.getAttribute('href'),
+      use.getAttributeNS('http://www.w3.org/1999/xlink', 'href'),
+    ].filter((href) => href !== null);
+    if (!references.length || references.some((href) => !/^#[^\s#]+$/.test(href))) {
+      use.remove();
+    }
+  }
+};
+
+// Books embed figures as <object data="fig.svg" type="image/svg+xml">SVG</object>.
+// An object loads an active document, so none is kept: one that shows an image
+// from the book (a blob: resource with an image type, or a data:image/ URL)
+// becomes an <img>, which renders SVG inertly, with the fallback text as its alt
+// (shown if the image can't load); any other object leaves only its fallback
+// content. Runs on DOMPurify's inert output, before render.
+const replaceObjects = (root: Element) => {
+  for (const object of root.querySelectorAll('object')) {
+    const data = object.getAttribute('data') ?? '';
+    const type = object.getAttribute('type')?.toLowerCase() ?? '';
+    const isBookImage = data.startsWith('blob:')
+      ? type.startsWith('image/')
+      : data.startsWith('data:image/');
+    if (!isBookImage) {
+      // a loop, not replaceWith(...childNodes): a huge fallback would overflow
+      // the call stack, and a throw here leaves the chapter unsanitized
+      while (object.firstChild) object.before(object.firstChild);
+      object.remove();
+      continue;
+    }
+    const img = object.ownerDocument.createElement('img');
+    for (const { name, value } of object.attributes) {
+      if (name !== 'data' && name !== 'type') img.setAttribute(name, value);
+    }
+    img.setAttribute('src', data);
+    const alt = object.textContent?.replace(/\s+/g, ' ').trim();
+    if (alt) img.setAttribute('alt', alt);
+    object.replaceWith(img);
+  }
+};
+
+// Markup copied out of a book document into the app window (the table viewer,
+// paragraph mode) would run there with the app's privileges, and a `<style>`
+// would restyle the whole app, so it is sanitized again on the way in.
+export const sanitizeBookFragment = (html: string) =>
+  DOMPurify.sanitize(html, {
+    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input'],
+    FORBID_ATTR: ['srcdoc'],
+    ALLOWED_URI_REGEXP: FRAGMENT_URI_REGEXP,
+  });
+
 export const sanitizerTransformer: Transformer = {
   name: 'sanitizer',
 
@@ -32,16 +99,17 @@ export const sanitizerTransformer: Transformer = {
     // character references, breaking Persian/Arabic text shaping. Both the
     // literal character and its numeric-entity form (produced by XMLSerializer)
     // must be restored to the literal after serialization, just like U+00A0.
-    const result = ctx.content.replaceAll('&nbsp;', '&#160;');
+    const result = unprefixForeignElements(ctx.content.replaceAll('&nbsp;', '&#160;'));
 
     const sanitized = DOMPurify.sanitize(result, {
       WHOLE_DOCUMENT: true,
-      FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
+      FORBID_TAGS: ['script', 'iframe', 'embed'],
       FORBID_ATTR: ['srcdoc'],
-      ALLOWED_URI_REGEXP:
-        /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
-      ADD_TAGS: ['link', 'meta'],
-      ADD_ATTR: (attributeName: string) => {
+      ALLOWED_URI_REGEXP: BOOK_URI_REGEXP,
+      // every <object> is replaced by replaceObjects below
+      ADD_TAGS: ['link', 'meta', 'use', 'object'],
+      ADD_ATTR: (attributeName: string, tagName: string) => {
+        if (tagName === 'object' && attributeName === 'data') return true;
         const attrWhitelist = [
           'xmlns',
           'http-equiv',
@@ -64,7 +132,9 @@ export const sanitizerTransformer: Transformer = {
         );
       },
       RETURN_DOM: true,
-    });
+    }) as Element;
+    removeNonLocalUses(sanitized);
+    replaceObjects(sanitized);
 
     const serializer = new XMLSerializer();
     let serialized = serializer.serializeToString(sanitized);
@@ -89,18 +159,92 @@ export const sanitizerTransformer: Transformer = {
   },
 };
 
+// Manifest media types are hand-written: compare the bare lowercase type so
+// `Application/XHTML+xml; charset=utf-8` is still sanitized as XHTML.
+export const normalizeMediaType = (type: string | null | undefined) =>
+  (type ?? '').split(';')[0]!.trim().toLowerCase();
+
+const SECTION_DOCUMENT_TYPES = ['application/xhtml+xml', 'text/html', 'image/svg+xml'];
+
+// A spine section loads as a top-level document in the reader iframe. Any type
+// the sanitizers don't handle (XML, missing, unknown) could still render as an
+// active document, so only passive media types pass through; the rest is text.
+// A `+xml` subtype renders as an XML document whatever its top-level type.
+export const getSectionDocumentType = (type: string) =>
+  SECTION_DOCUMENT_TYPES.includes(type) ||
+  (/^(image|audio|video)\//.test(type) && !type.endsWith('+xml'))
+    ? type
+    : 'text/plain';
+
+// A namespace prefix names a namespace, not a different element: `<s:svg>` is the same SVG
+// as `<svg>`. DOMPurify reads an in-place root's `nodeName`, which carries the prefix, so a
+// prefixed root is refused outright ("root node is forbidden") and prefixed children are
+// dropped. Rewriting each element to its local name in the same namespace leaves the
+// drawing identical and lets the sanitizer see the tags it knows.
+//
+// Attributes are copied as they stand. Without its prefix, `x:href` in another namespace
+// would be named `href` too, and `getAttribute('href')` could then read it in place of the
+// real one, letting an external `<use>` pass `removeNonLocalUses`.
+function hasPrefixedElement(root: Element): boolean {
+  return root.prefix !== null || [...root.getElementsByTagName('*')].some((el) => el.prefix);
+}
+
+function dropElementPrefixes(root: Element): Element {
+  const doc = root.ownerDocument;
+  const rebuild = (el: Element): Element => {
+    const clean = doc.createElementNS(el.namespaceURI, el.localName);
+    for (const attr of [...el.attributes]) clean.setAttributeNodeNS(attr.cloneNode() as Attr);
+    for (const child of [...el.childNodes]) {
+      clean.appendChild(child.nodeType === 1 ? rebuild(child as Element) : child.cloneNode(true));
+    }
+    return clean;
+  };
+  const clean = rebuild(root);
+  doc.replaceChild(clean, root);
+  return clean;
+}
+
+// An EPUB 3 XHTML chapter can write its MathML or inline SVG with a namespace prefix:
+// `<m:math>` is the MathML `<math>` and `<svg:svg>` is the SVG `<svg>`. The chapter
+// sanitizer hands the markup to DOMPurify as a string, which parses it as text/html, and
+// the HTML parser does not resolve namespace prefixes: the prefixed element becomes an
+// unknown HTML element named "m:math" and is dropped with its children, leaving only the
+// text of the formula (issue #8861).
+//
+// Only the tags change: for each prefix the chapter binds to MathML or SVG, `<m:` and
+// `</m:` lose the prefix, so the parser reads the formula as the same `<math>` written
+// unprefixed. Everything else in the chapter, including elements of other namespaces
+// (Word's `<o:p>`), stays byte for byte as it was. Plain string replacement: a pattern
+// built from the prefix could throw, and a throw here skips the sanitizer.
+const FOREIGN_PREFIX_DECLARATION =
+  /\sxmlns:([^\s=]+)\s*=\s*["']http:\/\/www\.w3\.org\/(?:1998\/Math\/MathML|2000\/svg)["']/g;
+
+function unprefixForeignElements(content: string): string {
+  const prefixes = new Set([...content.matchAll(FOREIGN_PREFIX_DECLARATION)].map((m) => m[1]!));
+  let result = content;
+  for (const prefix of prefixes) {
+    result = result.replaceAll(`<${prefix}:`, '<').replaceAll(`</${prefix}:`, '</');
+  }
+  return result;
+}
+
 // SVG spine sections are active documents too. Keep the SVG root/namespace;
 // the XHTML transformer adds HTML wrappers that cannot be used for SVG blobs.
 export function sanitizeSvg(content: string): string {
   const doc = new DOMParser().parseFromString(content, 'image/svg+xml');
   if (doc.querySelector('parsererror') || doc.documentElement.localName !== 'svg') return '';
-  DOMPurify.sanitize(doc.documentElement, {
+  const root = hasPrefixedElement(doc.documentElement)
+    ? dropElementPrefixes(doc.documentElement)
+    : doc.documentElement;
+  DOMPurify.sanitize(root, {
     IN_PLACE: true,
     USE_PROFILES: { svg: true, svgFilters: true },
+    ADD_TAGS: ['use'],
     FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed'],
     FORBID_ATTR: ['srcdoc'],
     ALLOWED_URI_REGEXP:
       /^(?:(?:(?:f|ht)tps?|mailto|tel|blob|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
   });
-  return new XMLSerializer().serializeToString(doc.documentElement);
+  removeNonLocalUses(root);
+  return new XMLSerializer().serializeToString(root);
 }

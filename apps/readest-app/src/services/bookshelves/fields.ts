@@ -1,7 +1,12 @@
 import type { Book } from '@/types/book';
 import type { BookshelfFieldKind, BookshelfOperator } from '@/types/bookshelf';
-import { getBookPageCount } from '@/utils/book';
 import { stubTranslation as _ } from '@/utils/misc';
+
+// Defined here, not in utils/book.ts (which re-exports it): the replica sync
+// API route reaches this module, and utils/book.ts loads the document parsers
+// and language detection on every cold Worker start.
+export const getBookPageCount = (book: Book): number | undefined =>
+  book.progress?.[1] || book.pageCount || undefined;
 
 type FieldValue = string | number | boolean | string[] | undefined;
 export interface BookshelfField {
@@ -15,7 +20,7 @@ export interface BookshelfField {
   values?: string[];
   read: (book: Book) => FieldValue;
 }
-const textList = (value: unknown): string[] => {
+export const textList = (value: unknown): string[] => {
   if (Array.isArray(value)) return value.flatMap(textList);
   if (typeof value === 'string') return [value];
   if (value && typeof value === 'object' && 'name' in value) return textList(value.name);
@@ -23,8 +28,10 @@ const textList = (value: unknown): string[] => {
 };
 const date = (value: string | undefined) =>
   value && Number.isFinite(Date.parse(value)) ? Date.parse(value) : undefined;
+/** Audiobooks played from a server: their filePath is no local file. */
+const STREAMING_FORMATS = ['ABS', 'OPDSAUDIO', 'BOOKORBIT'];
 /** Formats whose books play through the audiobook player rather than the reader. */
-const AUDIO_FORMATS = ['ABS', 'OPDSAUDIO', 'BOOKORBIT'];
+const AUDIO_FORMATS = [...STREAMING_FORMATS, 'M4B'];
 // Both copies matter: a metadata edit or a synced row can leave only one of them
 // (see src/utils/audiobook.ts), and reading just one misfiles podcasts as audiobooks.
 const absMediaType = (b: Book) => b.absMediaType ?? b.metadata?.absMediaType;
@@ -167,7 +174,7 @@ export const BOOKSHELF_FIELDS: BookshelfField[] = [
     read: (b) =>
       b.downloadedAt || b.absDownloadedAt
         ? 'local'
-        : AUDIO_FORMATS.includes(b.format)
+        : STREAMING_FORMATS.includes(b.format)
           ? 'streaming'
           : b.uploadedAt
             ? 'cloud'
@@ -198,7 +205,7 @@ export const BOOKSHELF_FIELDS: BookshelfField[] = [
       const local = !!(
         b.downloadedAt ||
         b.absDownloadedAt ||
-        (b.filePath && !AUDIO_FORMATS.includes(b.format))
+        (b.filePath && !STREAMING_FORMATS.includes(b.format))
       );
       if (!b.uploadedAt) return local ? 'localOnly' : undefined;
       return local ? 'downloaded' : 'cloudOnly';

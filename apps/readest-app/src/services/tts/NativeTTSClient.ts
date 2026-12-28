@@ -6,8 +6,11 @@ import { parseSSMLMarks } from '@/utils/ssml';
 import { stubTranslation as _ } from '@/utils/misc';
 import { TTSCapabilities, TTSClient, TTSMessageEvent } from './TTSClient';
 import { TTSGranularity, TTSMark, TTSVoice, TTSVoicesGroup } from './types';
+import { getSpokenText } from './spokenText';
 import { TTSUtils } from './TTSUtils';
-import { DEFAULT_PARAGRAPH_GAP_SEC, TTSController } from './TTSController';
+import { DEFAULT_PARAGRAPH_GAP_SEC } from './gap';
+import { offersVoice } from './voiceGroups';
+import { TTSController } from './TTSController';
 
 type TTSEventPayload = {
   utteranceId: string;
@@ -26,6 +29,7 @@ type QueuedMark = {
 // Utterances the Android engine holds at once: the one playing and the next,
 // which the engine synthesizes while the first plays.
 const QUEUE_DEPTH = 2;
+const ANDROID_INIT_TIMEOUT_MS = 8_000;
 
 const TTSEngines = {
   default: 'System TTS',
@@ -80,6 +84,8 @@ export class NativeTTSClient implements TTSClient {
   #submitChain: Promise<unknown> = Promise.resolve();
 
   #eventListener: PluginListener | null = null;
+  // A local engine can finish a short sentence before invoke returns its ID.
+  #pendingSpeakEvents = new Set<TTSEventPayload[]>();
   #activeUtterances = new Map<
     string,
     {
@@ -107,7 +113,10 @@ export class NativeTTSClient implements TTSClient {
           }
 
           const utteranceData = this.#activeUtterances.get(utteranceId);
-          if (!utteranceData) return;
+          if (!utteranceData) {
+            for (const pending of this.#pendingSpeakEvents) pending.push(event);
+            return;
+          }
 
           const ttsEvent: TTSMessageEvent = { code, message, mark };
           utteranceData.eventQueue.push(ttsEvent);
@@ -128,37 +137,86 @@ export class NativeTTSClient implements TTSClient {
   }
 
   async init(): Promise<boolean> {
-    const result = await invoke<{ success: boolean }>('plugin:native-tts|init');
+    const isAndroid = this.controller?.appService?.isAndroidApp ?? getOSPlatform() === 'android';
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const request = invoke<{ success: boolean }>('plugin:native-tts|init');
+    const result = await (isAndroid
+      ? Promise.race([
+          request,
+          new Promise<{ success: boolean }>((resolve) => {
+            timeout = setTimeout(() => resolve({ success: false }), ANDROID_INIT_TIMEOUT_MS);
+          }),
+        ]).finally(() => clearTimeout(timeout))
+      : request);
     this.initialized = result.success;
     if (this.initialized) {
-      this.setupEventListener();
+      await this.setupEventListener();
     }
     return this.initialized;
   }
 
-  #track(utteranceId: string) {
-    this.#activeUtterances.set(utteranceId, {
-      eventQueue: [],
-      resolver: null,
-      finished: false,
-    });
+  // Character voices apply only to their part of a sentence. Keep the
+  // reading voice for the player and for queued paragraph handovers.
+  async #selectVoice(mark: TTSMark, previewVoice?: string) {
+    const reader = previewVoice ?? (await this.getVoiceIdFromLang(mark.language));
+    const voice =
+      mark.voice && offersVoice(await this.getVoices(mark.language), mark.voice)
+        ? mark.voice
+        : reader;
+    await invoke('plugin:native-tts|set_voice', { payload: { voice } });
+    return reader;
   }
 
-  async *speakMark(mark: TTSMark, signal: AbortSignal) {
-    const { language: voiceLang } = mark;
-    const voiceId = await this.getVoiceIdFromLang(voiceLang);
-    this.#currentVoiceId = voiceId;
-    this.#speakingLang = voiceLang;
-    await this.setVoice(voiceId);
+  async #startUtterance(mark: TTSMark, options?: { queue: boolean; silenceMs: number }) {
+    const pendingEvents: TTSEventPayload[] = [];
+    this.#pendingSpeakEvents.add(pendingEvents);
     try {
-      const result = await invoke<{ utteranceId: string }>('plugin:native-tts|speak', {
-        payload: { text: mark.text },
+      const text = getSpokenText(mark.text, mark.language)?.text ?? mark.text;
+      const { utteranceId } = await invoke<{ utteranceId: string }>('plugin:native-tts|speak', {
+        payload: { text, ...options },
       });
-      this.#track(result.utteranceId);
-      yield* this.#utteranceEvents(result.utteranceId, mark, signal);
+      const earlyEvents = pendingEvents.filter((ev) => ev.utteranceId === utteranceId);
+      const finished = earlyEvents.some((ev) => ev.code === 'end' || ev.code === 'error');
+      this.#activeUtterances.set(utteranceId, {
+        eventQueue: earlyEvents,
+        resolver: null,
+        finished,
+      });
+      return { utteranceId, finished };
+    } finally {
+      this.#pendingSpeakEvents.delete(pendingEvents);
+    }
+  }
+
+  // `previewVoice`: speak with this voice for a preview, leaving the voice the
+  // session reads with as it is.
+  async *speakMark(mark: TTSMark, preload: boolean, signal: AbortSignal, previewVoice?: string) {
+    if (preload) {
+      yield { code: 'end', message: 'Dummy preload finished' } as TTSMessageEvent;
+      return;
+    }
+    const reader = await this.#selectVoice(mark, previewVoice);
+    if (!previewVoice) {
+      this.#currentVoiceId = reader;
+      this.#speakingLang = mark.language;
+    }
+    if (signal.aborted) return;
+    try {
+      const { utteranceId } = await this.#startUtterance(mark);
+      yield* this.#utteranceEvents(utteranceId, mark, signal);
     } catch (error) {
       console.error('Failed to speak:', error);
       throw error;
+    }
+  }
+
+  // Speaks `text` with `voiceId` at `rate` until it ends or `signal` aborts.
+  async preview(voiceId: string, text: string, lang: string, rate: number, signal: AbortSignal) {
+    if (!this.initialized && !(await this.init())) throw new Error('System TTS unavailable');
+    await this.setRate(rate);
+    const mark: TTSMark = { offset: 0, name: 'preview', text, language: lang };
+    for await (const event of this.speakMark(mark, false, signal, voiceId)) {
+      if (event.code === 'error' && !signal.aborted) throw new Error(event.message);
     }
   }
 
@@ -170,12 +228,23 @@ export class NativeTTSClient implements TTSClient {
         utteranceData.resolver({ value: error, done: true });
         utteranceData.resolver = null;
       }
-      this.stop();
+      // A delayed reply from canceled speech must not stop its replacement.
+      if (this.controller?.appService?.isLinuxApp) {
+        void invoke('plugin:native-tts|stop', { payload: { utteranceId } }).catch((error) =>
+          console.warn('Native TTS cancellation failed:', error),
+        );
+      } else {
+        void this.stop();
+      }
     };
 
     signal.addEventListener('abort', abortHandler);
 
     try {
+      if (signal.aborted) {
+        abortHandler();
+        return;
+      }
       while (true) {
         const utteranceData = this.#activeUtterances.get(utteranceId);
         if (!utteranceData) break;
@@ -223,18 +292,23 @@ export class NativeTTSClient implements TTSClient {
     const id = this.#submitChain.then(async () => {
       try {
         if (generation !== this.#generation) return null;
-        entry.voiceId = await this.getVoiceIdFromLang(entry.mark.language);
-        await this.setVoice(entry.voiceId);
+        entry.voiceId = await this.#selectVoice(entry.mark);
         if (generation !== this.#generation) return null;
-        const { utteranceId } = await invoke<{ utteranceId: string }>('plugin:native-tts|speak', {
-          payload: { text: entry.mark.text, queue, silenceMs: entry.silenceMs },
+        const { utteranceId, finished } = await this.#startUtterance(entry.mark, {
+          queue,
+          silenceMs: entry.silenceMs,
         });
-        if (generation !== this.#generation) return null;
-        this.#track(utteranceId);
-        this.#inFlight.add(utteranceId);
+        if (generation !== this.#generation) {
+          this.#activeUtterances.delete(utteranceId);
+          return null;
+        }
+        if (!finished) this.#inFlight.add(utteranceId);
         return utteranceId;
       } finally {
-        if (generation === this.#generation) this.#submitting--;
+        if (generation === this.#generation) {
+          this.#submitting--;
+          this.#fillAhead();
+        }
       }
     });
     this.#submitChain = id.catch(() => {});
@@ -310,6 +384,7 @@ export class NativeTTSClient implements TTSClient {
       let lastCode: string | undefined;
       for await (const ev of this.#utteranceEvents(utteranceId, mark, signal)) {
         lastCode = ev.code;
+        if (ev.code === 'end' && marks[i + 1]?.name === mark.name) continue;
         yield ev;
       }
       if (i === marks.length - 1 && lastCode === 'end') this.#endedNaturally = true;
@@ -345,9 +420,12 @@ export class NativeTTSClient implements TTSClient {
   }
 
   async *#speakEach(marks: TTSMark[], signal: AbortSignal) {
-    for (const mark of marks) {
+    for (const [i, mark] of marks.entries()) {
       this.controller?.dispatchSpeakMark(mark);
-      yield* this.speakMark(mark, signal);
+      for await (const ev of this.speakMark(mark, false, signal)) {
+        if (ev.code === 'end' && marks[i + 1]?.name === mark.name) continue;
+        yield ev;
+      }
     }
   }
 
@@ -393,8 +471,10 @@ export class NativeTTSClient implements TTSClient {
   }
 
   async setRate(rate: number) {
-    // Power the rate to match the EdgeTTS behavior
-    this.#rate = parseFloat(Math.pow(rate, 2.5).toFixed(2));
+    // Mobile APIs need the exponent; speech-dispatcher uses a relative rate.
+    // A preview's client may have no controller to ask.
+    const isLinux = this.controller?.appService?.isLinuxApp ?? getOSPlatform() === 'linux';
+    this.#rate = isLinux ? rate : parseFloat(Math.pow(rate, 2.5).toFixed(2));
     await invoke('plugin:native-tts|set_rate', { payload: { rate: this.#rate } });
   }
 
@@ -416,11 +496,13 @@ export class NativeTTSClient implements TTSClient {
       const result = await invoke<{ voices: TTSVoice[] }>('plugin:native-tts|get_all_voices');
       // Match Web Speech's Apple voice-family exclusions. iOS also exposes
       // novelty and legacy Eloquence voices through the native API.
-      this.#voices = result.voices.filter(
-        (voice) =>
-          !voice.id.startsWith('com.apple.eloquence.') &&
-          !voice.id.startsWith('com.apple.speech.synthesis.voice.'),
-      );
+      this.#voices = result.voices
+        .filter(
+          (voice) =>
+            !voice.id.startsWith('com.apple.eloquence.') &&
+            !voice.id.startsWith('com.apple.speech.synthesis.voice.'),
+        )
+        .map((voice) => ({ ...voice, lang: TTSUtils.normalizeVoiceLang(voice.lang) }));
       return this.#voices;
     } catch (error) {
       console.error('Failed to get all voices:', error);
@@ -461,6 +543,7 @@ export class NativeTTSClient implements TTSClient {
           ({
             id: groupId,
             name: TTSEngines[groupId] || groupId,
+            engine: this.name,
             voices: voices.sort(TTSUtils.sortVoicesPreferLocaleFunc(locale)),
             disabled: !this.initialized || voices.length === 0,
           }) as TTSVoicesGroup,

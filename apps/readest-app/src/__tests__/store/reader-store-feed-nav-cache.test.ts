@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { BookData } from '@/store/bookDataStore';
@@ -69,17 +70,20 @@ const cachedNav = {
   sections: {},
 };
 
-const open = async (id = 'feed') => {
+const open = async (id = 'feed', key = `${id}-1`) => {
   const appService = {
     loadBookConfig: vi.fn(async () => ({ viewSettings: {}, updatedAt: 0 })),
     loadBookContent: vi.fn(async () => ({ file: new File([], 'book.epub') })),
     loadBookNav: vi.fn(async () => cachedNav),
+    getBookFileStamp: async () => null,
+    loadBookCache: vi.fn(async () => null),
     resolveNativeBookFilePath: vi.fn(async () => null),
     saveBookNav: vi.fn(),
+    saveBookCache: vi.fn(async () => {}),
   };
   await useReaderStore
     .getState()
-    .initViewState({ getAppService: async () => appService } as never, id, `${id}-1`);
+    .initViewState({ getAppService: async () => appService } as never, id, key);
   return appService;
 };
 
@@ -91,6 +95,7 @@ describe('readerStore feed book navigation', () => {
     vi.clearAllMocks();
     vi.stubEnv('NODE_ENV', 'production');
     useBookDataStore.setState({ booksData: {} });
+    useReaderStore.setState({ viewStates: {} });
     vi.mocked(useLibraryStore.getState().getBookByHash).mockReturnValue(book as never);
     mocks.openFeedBookDoc.mockResolvedValue({
       metadata: { title: 'Feed' },
@@ -110,6 +115,19 @@ describe('readerStore feed book navigation', () => {
     expect(mocks.computeBookNav).toHaveBeenCalled();
     expect(bookData().bookDoc?.toc).toEqual(freshNav.toc);
     expect(appService.saveBookNav).not.toHaveBeenCalled();
+  });
+
+  test('reads the feed again when it is reopened, with the articles gathered since', async () => {
+    await open();
+    useReaderStore.getState().clearViewState('feed-1');
+    await open();
+    expect(mocks.openFeedBookDoc).toHaveBeenCalledTimes(2);
+  });
+
+  test('a second view of an open feed shares its book', async () => {
+    await open();
+    await open('feed', 'feed-2');
+    expect(mocks.openFeedBookDoc).toHaveBeenCalledTimes(1);
   });
 
   test('uses the current nav cache for a regular EPUB', async () => {

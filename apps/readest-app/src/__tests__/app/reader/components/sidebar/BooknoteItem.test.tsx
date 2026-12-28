@@ -1,3 +1,4 @@
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import dayjs from 'dayjs';
 import relativeTime from 'dayjs/plugin/relativeTime';
@@ -47,7 +48,7 @@ vi.mock('@/context/EnvContext', () => ({
 
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: () => ({
-    settings: { globalReadSettings: { customHighlightColors: {} } },
+    settings: { globalReadSettings: { customHighlightColors: {} }, globalViewSettings: {} },
   }),
 }));
 
@@ -61,11 +62,11 @@ vi.mock('@/store/readerStore', () => ({
 }));
 
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({
+  ...bookDataStoreHooks(() => ({
     getConfig: () => ({ booknotes: mocks.state.booknotes }),
     saveConfig: mocks.saveConfig,
     updateBooknotes: mocks.updateBooknotes,
-  }),
+  })),
 }));
 
 vi.mock('@/hooks/useTranslation', () => ({
@@ -127,6 +128,33 @@ describe('BooknoteItem', () => {
     expect(
       badge.compareDocumentPosition(firstText) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it('shows what was drawn on a page, but not marks that need their text', () => {
+    const drawing = (ink: object) =>
+      makeItem({
+        type: 'ink',
+        text: 'Page 3',
+        ink: [
+          {
+            id: 's',
+            color: '#1a1a1a',
+            width: 0.01,
+            points: [
+              [0.1, 0.1],
+              [0.2, 0.2],
+            ],
+            ...ink,
+          },
+        ],
+      });
+    renderItem(drawing({ page: 2 }));
+    expect(document.querySelector('.booknote-text')!.textContent).toBe('Page 3');
+    expect(document.querySelectorAll('svg path[stroke="#1a1a1a"]')).toHaveLength(1);
+    cleanup();
+
+    renderItem(drawing({ anchor: 'epubcfi(/6/4!/4/2/1:5)', shape: 'flow' }));
+    expect(document.querySelectorAll('svg path[stroke="#1a1a1a"]')).toHaveLength(0);
   });
 
   it('refreshes the relative time every minute without remounting the item', () => {
@@ -283,6 +311,61 @@ describe('BooknoteItem', () => {
     expect(actionsClass()).not.toContain('group-hover');
     expect(actionsClass()).toContain('group-focus-within:max-h-8');
     expect(screen.getByRole('button', { name: 'Delete' }).className).not.toContain('group-hover');
+  });
+
+  it('in selection mode a tap on the card selects it instead of navigating (#6163)', () => {
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    const onToggleSelection = vi.fn();
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem()}
+            inlineNoteEditing
+            onToggleSelection={onToggleSelection}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    fireEvent.click(screen.getByText('highlighted words'));
+    expect(onToggleSelection).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(onToggleSelection).toHaveBeenCalledTimes(2);
+    expect(dispatch).not.toHaveBeenCalledWith('navigate', expect.anything());
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
+
+  it('in selection mode a link in a note selects the card without leaving the reader', () => {
+    const onToggleSelection = vi.fn();
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem({ note: '[site](https://example.com)' })}
+            onToggleSelection={onToggleSelection}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    expect(fireEvent.click(screen.getByRole('link', { name: 'site' }))).toBe(false);
+    expect(onToggleSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the checkbox of an annotation with no text', () => {
+    render(
+      <BooknoteTimeProvider>
+        <ul>
+          <BooknoteItem
+            bookKey='hash1-primary'
+            item={makeItem({ text: '' })}
+            onToggleSelection={vi.fn()}
+          />
+        </ul>
+      </BooknoteTimeProvider>,
+    );
+    expect(screen.getByRole('checkbox', { name: 'Annotation' })).toBeTruthy();
   });
 
   it('long press on iOS focuses the card to reveal actions without navigating (#6568)', () => {

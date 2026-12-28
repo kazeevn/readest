@@ -240,13 +240,15 @@ const HighlightOptions: React.FC<HighlightOptionsProps> = ({
         'highlight-options absolute flex items-center justify-between',
         isVertical ? 'flex-col' : 'flex-row',
       )}
+      // The strip and its padding, beside the toolbar: past all of its rows
+      // when the tools wrap (#8013).
       style={{
         gap: optionsGap,
-        width: `${popupWidth}px`,
-        height: `${popupHeight}px`,
+        width: `${isVertical ? optionsOffset : popupWidth}px`,
+        height: `${isVertical ? popupHeight : optionsOffset}px`,
         ...(isVertical
-          ? { left: `${optionsOffset * (placeBefore ? -1 : 1)}px` }
-          : { top: `${optionsOffset * (placeBefore ? -1 : 1)}px` }),
+          ? { left: `${placeBefore ? -optionsOffset : popupWidth}px` }
+          : { top: `${placeBefore ? -optionsOffset : popupHeight}px` }),
       }}
     >
       <div
@@ -326,8 +328,9 @@ const HighlightOptions: React.FC<HighlightOptionsProps> = ({
           className={clsx(
             'not-eink:border-base-content/20 eink-bordered not-eink:shadow-xs flex shrink-0 items-center justify-center rounded-full border p-0 transition-colors',
             'bg-base-300 theme-dark:bg-base-100',
+            // E-ink flattens the icon ink, so the active state inverts the chip.
             globalToggleActive
-              ? 'not-eink:text-primary'
+              ? 'not-eink:text-primary eink-contrast'
               : 'not-eink:text-base-content/80 hover:not-eink:text-base-content',
           )}
           style={{ width: size30, height: size30 }}

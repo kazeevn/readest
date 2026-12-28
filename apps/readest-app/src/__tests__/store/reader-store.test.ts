@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import type { FoliateView } from '@/types/view';
 import type { Insets } from '@/types/misc';
@@ -101,7 +102,6 @@ function seedViewState(key: string, overrides: Record<string, unknown> = {}) {
         ttsEnabled: false,
         autoScrollEnabled: false,
         drawingEnabled: false,
-        syncing: false,
         gridInsets: null,
         previewMode: false,
         viewSettings: null,
@@ -252,6 +252,62 @@ describe('readerStore', () => {
       expect(retrieved).toEqual(settings);
     });
 
+    test('keeps the sidebar tab chosen in the book config when a primary view saves settings', () => {
+      const key = 'bookid-0';
+      const live = { sideBarTab: 'toc', ttsLocation: 'cfi-1' } as unknown as ViewSettings;
+      seedViewState(key, { viewSettings: live });
+      const bookData = (sideBarTab: string) => ({
+        bookid: {
+          id: 'bookid',
+          book: null,
+          file: null,
+          config: { updatedAt: Date.now(), viewSettings: { ...live, sideBarTab } },
+          bookDoc: null,
+          isFixedLayout: false,
+        } as BookData,
+      });
+      useBookDataStore.setState({ booksData: bookData('toc') });
+
+      // The sidebar writes its tab to the book config only (#6836)...
+      useBookDataStore.setState({ booksData: bookData('annotations') });
+      // ...then Read Aloud saves the next sentence through the live settings.
+      useReaderStore.getState().setViewSettings(key, { ...live, ttsLocation: 'cfi-2' });
+
+      const saved = useBookDataStore.getState().booksData['bookid']!.config!.viewSettings!;
+      expect(saved.sideBarTab).toBe('annotations');
+      expect(saved.ttsLocation).toBe('cfi-2');
+    });
+
+    test("saves Read Aloud's position without notifying the reader", () => {
+      const key = 'bookid-0';
+      const live = { sideBarTab: 'toc', ttsLocation: 'cfi-1' } as unknown as ViewSettings;
+      seedViewState(key, { viewSettings: live });
+      useBookDataStore.setState({
+        booksData: {
+          bookid: {
+            id: 'bookid',
+            book: null,
+            file: null,
+            config: { updatedAt: 0, viewSettings: { ...live, sideBarTab: 'annotations' } },
+            bookDoc: null,
+            isFixedLayout: false,
+          } as BookData,
+        },
+      });
+      const notified = vi.fn();
+      const unsubscribe = useReaderStore.subscribe(notified);
+
+      useReaderStore.getState().setTTSLocation(key, 'cfi-2');
+      unsubscribe();
+
+      expect(notified).not.toHaveBeenCalled();
+      expect(useReaderStore.getState().getViewSettings(key)!.ttsLocation).toBe('cfi-2');
+      const config = useBookDataStore.getState().booksData['bookid']!.config!;
+      expect(config.viewSettings!.ttsLocation).toBe('cfi-2');
+      expect(config.viewSettings!.sideBarTab).toBe('annotations');
+      expect(config.updatedAt).toBeGreaterThan(0);
+    });
+
     test('setViewSettings does nothing for empty key', () => {
       useReaderStore.getState().setViewSettings('', { fontSize: 16 } as unknown as ViewSettings);
       // Should not throw or create new state
@@ -290,16 +346,17 @@ describe('readerStore', () => {
       useReaderStore.getState().setIsLoading('book-1', false);
       expect(useReaderStore.getState().viewStates['book-1']!.loading).toBe(false);
     });
-  });
 
-  describe('setIsSyncing', () => {
-    test('sets syncing on view state', () => {
+    // The translation hook resets loading from its cleanup and timers, which
+    // run after the book was closed: a view state brought back then made the
+    // next open of the same book skip loading and show a blank reader.
+    test('does not bring back the view state of a closed book', () => {
       seedViewState('book-1');
-      useReaderStore.getState().setIsSyncing('book-1', true);
-      expect(useReaderStore.getState().viewStates['book-1']!.syncing).toBe(true);
-
-      useReaderStore.getState().setIsSyncing('book-1', false);
-      expect(useReaderStore.getState().viewStates['book-1']!.syncing).toBe(false);
+      useReaderStore.getState().setBookKeys(['book-1']);
+      useReaderStore.getState().clearViewState('book-1');
+      useReaderStore.getState().setIsLoading('book-1', false);
+      expect(useReaderStore.getState().getViewState('book-1')).toBeNull();
+      expect(useReaderStore.getState().areBooksOpen(['book'])).toBe(false);
     });
   });
 
@@ -327,6 +384,109 @@ describe('readerStore', () => {
         bottom: 0,
         left: 0,
       });
+    });
+  });
+
+  describe('setProgress', () => {
+    // foliate repeats each page turn's relocate once its scroll settles, with the same location.
+    test('a repeated location leaves the library and the book config unchanged', () => {
+      seedViewState('abc-1', { isPrimary: true });
+      useBookDataStore.setState({
+        booksData: {
+          abc: { id: 'abc', config: { updatedAt: 0 }, isFixedLayout: false } as unknown as BookData,
+        },
+      });
+      const book: { hash: string; readingStatus: string; progress?: [number, number] } = {
+        hash: 'abc',
+        readingStatus: 'reading',
+      };
+      const { getBookByHash, updateBookProgress } = useLibraryStore.getState();
+      vi.mocked(getBookByHash).mockImplementation(() => book as never);
+      vi.mocked(updateBookProgress).mockReset();
+      vi.mocked(updateBookProgress).mockImplementation((_hash, progress) => {
+        book.progress = progress;
+      });
+      const listener = vi.fn();
+      const unsubscribe = useBookDataStore.subscribe(listener);
+      const relocate = () =>
+        useReaderStore
+          .getState()
+          .setProgress(
+            'abc-1',
+            'epubcfi(/6/4!/2)',
+            {} as never,
+            undefined,
+            { current: 0, total: 3 } as never,
+            { current: 4, next: 5, total: 100 } as never,
+            {} as never,
+            {} as Range,
+            0.05,
+          );
+      relocate();
+      relocate();
+      expect(updateBookProgress).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(useBookDataStore.getState().booksData['abc']!.config!.location).toBe(
+        'epubcfi(/6/4!/2)',
+      );
+      unsubscribe();
+    });
+
+    // A two-page spread is at its left page, so a comic that ends on a pair never read 100%.
+    test.each([
+      ['the last page, alone', 20, true, 'finished'],
+      ['the last two pages, side by side', 19, true, 'finished'],
+      ['the last page but one, alone', 19, false, 'reading'],
+      ['the first page, in a strip that is still being laid out', 1, true, 'reading'],
+    ])('a comic on %s is %s of 20, at the end: %s, %s', (_name, page, atEnd, status) => {
+      seedViewState('abc-1', { isPrimary: true });
+      useBookDataStore.setState({
+        booksData: {
+          abc: { id: 'abc', config: { updatedAt: 0 }, isFixedLayout: true } as unknown as BookData,
+        },
+      });
+      const { getBookByHash, updateBookProgress } = useLibraryStore.getState();
+      const book = { hash: 'abc', readingStatus: 'reading' };
+      vi.mocked(getBookByHash).mockImplementation(() => book as never);
+      vi.mocked(updateBookProgress).mockReset();
+      useReaderStore
+        .getState()
+        .setProgress(
+          'abc-1',
+          'epubcfi(/6/38)',
+          {} as never,
+          undefined,
+          { current: page - 1, total: 20 } as never,
+          { current: 400, next: 500, total: 1000 } as never,
+          {} as never,
+          {} as Range,
+          0.95,
+          atEnd,
+        );
+      expect(updateBookProgress).toHaveBeenCalledWith('abc', [page, 20], status);
+    });
+  });
+
+  describe('setting a value a view state already holds', () => {
+    // BookmarkToggler sets the ribbon after every page turn; each notification re-rendered every
+    // component subscribed to the whole store, the reader page included
+    test('notifies no subscriber', () => {
+      seedViewState('book-1', { gridInsets: { top: 1, right: 2, bottom: 3, left: 4 } });
+      const store = useReaderStore.getState();
+      const notified = vi.fn();
+      const unsubscribe = useReaderStore.subscribe(notified);
+      store.setBookmarkRibbonVisibility('book-1', false);
+      store.setTTSEnabled('book-1', false);
+      store.setDrawingEnabled('book-1', false);
+      store.setAutoScrollEnabled('book-1', false);
+      store.setIsLoading('book-1', false);
+      store.setViewInited('book-1', false);
+      store.setPreviewMode('book-1', false);
+      store.setGridInsets('book-1', { top: 1, right: 2, bottom: 3, left: 4 });
+      expect(notified).not.toHaveBeenCalled();
+      store.setBookmarkRibbonVisibility('book-1', true);
+      expect(notified).toHaveBeenCalledTimes(1);
+      unsubscribe();
     });
   });
 

@@ -1,8 +1,11 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, Mock, test, vi } from 'vitest';
+import { clearGlosses } from '@/app/reader/utils/wordlensRuby';
 import { TTSController } from '@/services/tts/TTSController';
 import { TTSClient, TTSMessageEvent } from '@/services/tts/TTSClient';
-import { recordMeasuredDuration } from '@/services/tts/ttsDuration';
+import { getMeasuredDuration, recordMeasuredDuration } from '@/services/tts/ttsDuration';
+import { parseSSMLMarks } from '@/utils/ssml';
 import { FoliateView } from '@/types/view';
+import type { SectionMark } from '@/services/tts/providers/cache';
 
 // --- Heavy clients replaced with light fakes (same pattern as the main
 // controller suite); foliate tts.js provides a REAL-shaped getSentences fake
@@ -211,6 +214,58 @@ describe('TTSController section timeline', () => {
     expect(controller.getPlaybackInfo()).toBeNull();
   });
 
+  test('auto-advance starts from the live recording range after a stall', async () => {
+    const tts = controller.view.tts!;
+    const missed = '<speak><mark name="0"/>Missed paragraph.</speak>';
+    const audible = '<speak><mark name="2"/>Audible paragraph.</speak>';
+    vi.mocked(tts.next).mockReturnValueOnce(missed);
+    vi.mocked(tts.from).mockReturnValueOnce(audible);
+    const liveRange = sentenceRanges[2]!;
+    controller.ttsClient.getPlaybackCatchUp = vi.fn().mockResolvedValue(liveRange);
+    controller.state = 'playing';
+
+    await controller.forward(false, true);
+
+    await vi.waitFor(() =>
+      expect(controller.ttsClient.speak).toHaveBeenCalledWith(audible, expect.any(AbortSignal)),
+    );
+    expect(tts.from).toHaveBeenCalledWith(liveRange);
+    expect(controller.ttsClient.getPlaybackCatchUp).toHaveBeenCalledWith(
+      missed,
+      expect.any(AbortSignal),
+    );
+    expect(controller.ttsClient.speak).not.toHaveBeenCalledWith(missed, expect.any(AbortSignal));
+  });
+
+  test('pausing during recording catch-up waits for an explicit resume', async () => {
+    const tts = controller.view.tts!;
+    const missed = '<speak><mark name="0"/>Missed paragraph.</speak>';
+    const audible = '<speak><mark name="2"/>Audible paragraph.</speak>';
+    vi.mocked(tts.next).mockReturnValueOnce(missed);
+    vi.mocked(tts.from).mockReturnValueOnce(audible);
+    let finishCatchUp!: (range: Range) => void;
+    controller.ttsClient.getPlaybackCatchUp = vi.fn(
+      () =>
+        new Promise<Range>((resolve) => {
+          finishCatchUp = resolve;
+        }),
+    );
+    controller.state = 'playing';
+    await controller.forward(false, true);
+    await vi.waitFor(() => expect(controller.ttsClient.getPlaybackCatchUp).toHaveBeenCalled());
+
+    await controller.pause();
+    finishCatchUp(sentenceRanges[2]!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(controller.state).toBe('paused');
+    expect(controller.ttsClient.speak).not.toHaveBeenCalled();
+
+    await controller.resume();
+    await vi.waitFor(() =>
+      expect(controller.ttsClient.speak).toHaveBeenCalledWith(audible, expect.any(AbortSignal)),
+    );
+  });
+
   test('getPlaybackInfo is null for clients without a media clock', async () => {
     await controller.setVoice('', 'en'); // empty voice id: falls through to web client
     controller.ttsClient = controller.ttsWebClient;
@@ -306,6 +361,50 @@ describe('TTSController lyrics', () => {
     expect(lyrics!.lines).toEqual([S0, S1, S2]);
   });
 
+  const gloss = (sentence: Range, text: string, hint: string) => {
+    const at = sentence.startContainer as Text;
+    const word = sentence.cloneRange();
+    word.setStart(at, at.data.indexOf(text));
+    word.setEnd(at, at.data.indexOf(text) + text.length);
+    const ruby = at.ownerDocument.createElement('ruby');
+    ruby.className = 'wl-gloss';
+    word.surroundContents(ruby);
+    ruby.insertAdjacentHTML('beforeend', `<rt cfi-inert="">${hint}</rt>`);
+  };
+
+  test('a Word Lens gloss stands in parentheses after its word', async () => {
+    gloss(sentenceRanges[0]!, 'opening', 'first');
+    const { lines } = (await controller.getLyrics())!;
+    expect(lines).toEqual([S0.replace('opening', 'opening (first)'), S1, S2]);
+  });
+
+  test('a skipped reading stays out of the line, a gloss in kana stays in', async () => {
+    const [sentence] = sentenceRanges;
+    (sentence!.startContainer as Text).insertData(S0.length - 1, ' 憂鬱（ゆううつ）と辞書');
+    gloss(sentence!, '辞書', 'じしょ');
+    gloss(sentence!, 'opening', '開幕（かいまく）');
+    controller.setSkipInlineAnnotations(true);
+    const { lines } = (await controller.getLyrics())!;
+    expect(lines[0]).toBe(
+      `${S0.slice(0, -1)} 憂鬱と辞書 (じしょ).`.replace('opening', 'opening (開幕（かいまく）)'),
+    );
+  });
+
+  test('a line stays whole when Word Lens is switched off', async () => {
+    gloss(sentenceRanges[0]!, 'The', 'that');
+    await controller.ensureTimeline();
+    clearGlosses(sentenceRanges[0]!.startContainer.ownerDocument!);
+    const { lines } = (await controller.getLyrics())!;
+    expect(lines).toEqual([S0.replace('The', 'The (that)'), S1, S2]);
+  });
+
+  // Books draw rare characters with them, in a font of their own.
+  test('a private-use character of the book stays as it is', async () => {
+    (sentenceRanges[0]!.startContainer as Text).insertData(S0.length - 1, ' \uE000\uE001');
+    const { lines } = (await controller.getLyrics())!;
+    expect(lines[0]).toBe(`${S0.slice(0, -1)} \uE000\uE001.`);
+  });
+
   test('getCurrentLyricIndex falls back to the last spoken range', async () => {
     expect(controller.getCurrentLyricIndex()).toBe(-1); // no timeline yet
     await controller.ensureTimeline();
@@ -330,7 +429,9 @@ describe('TTSController lyrics', () => {
     expect(tts.from).not.toHaveBeenCalled();
   });
 
-  test('isBuffering covers the wait between handing over an utterance and hearing it', async () => {
+  test('isBuffering covers a wait of over a second between handing over an utterance and hearing it', async () => {
+    let now = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     await controller.ensureTimeline();
     expect(controller.isBuffering()).toBe(false);
 
@@ -350,11 +451,19 @@ describe('TTSController lyrics', () => {
       yield { code: 'boundary', message: 'first chunk', mark: '0' };
     });
 
+    const speak = controller.ttsClient.speak as ReturnType<typeof vi.fn>;
     await controller.seekToLyric(1);
-    await vi.waitFor(() => expect(controller.isBuffering()).toBe(true));
+    await vi.waitFor(() => expect(speak.mock.calls.some((call) => !call[2])).toBe(true));
+    // A system voice takes up to ~0.6 s to start any utterance: that is not
+    // buffering, and flashed the ring at paragraph starts (#8037).
+    now = 999;
+    expect(controller.isBuffering()).toBe(false);
+    now = 1000;
+    expect(controller.isBuffering()).toBe(true);
 
     release!();
     await vi.waitFor(() => expect(controller.isBuffering()).toBe(false));
+    clock.mockRestore();
   });
 
   test('isBuffering stays false while the session is not playing', async () => {
@@ -362,6 +471,36 @@ describe('TTSController lyrics', () => {
     controller.state = 'playing';
     await controller.pause();
     expect(controller.isBuffering()).toBe(false);
+  });
+
+  test('a line paused while it loads waits for Play', async () => {
+    await controller.ensureTimeline();
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    const speak = controller.ttsClient.speak as ReturnType<typeof vi.fn>;
+    speak.mockImplementation(async function* (
+      _ssml: string,
+      _signal: AbortSignal,
+      preload?: boolean,
+    ) {
+      if (preload) return await loading;
+      yield { code: 'end', message: 'done' };
+    });
+    const spoken = () => speak.mock.calls.filter((call) => !call[2]).length;
+
+    await controller.seekToLyric(1);
+    await vi.waitFor(() => expect(speak).toHaveBeenCalled());
+    // The client has nothing playing to pause yet.
+    await controller.pause();
+    finishLoading();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(spoken()).toBe(0);
+    expect(controller.state).toBe('paused');
+
+    await controller.resume();
+    await vi.waitFor(() => expect(spoken()).toBe(1));
   });
 
   test('getLyricPage resolves the line to the page number the footer shows', async () => {
@@ -382,5 +521,186 @@ describe('TTSController lyrics', () => {
     expect(await controller.getLyricPage(0)).toBeNull();
     await controller.ensureTimeline();
     expect(await controller.getLyricPage(99)).toBeNull();
+  });
+
+  test('the seek preview covers a ruby word its sentence starts in', async () => {
+    // Read Aloud speaks a kana reading, so a sentence that opens on a word
+    // with furigana starts inside its <rt>, which the overlayer never paints.
+    sectionDoc = new DOMParser().parseFromString(
+      '<!DOCTYPE html><html lang="ja"><body><p><ruby>彼<rt>かれ</rt></ruby>は走った。</p></body></html>',
+      'text/html',
+    );
+    const p = sectionDoc.querySelector('p')!;
+    const range = sectionDoc.createRange();
+    range.setStart(p.querySelector('rt')!.firstChild!, 0);
+    range.setEnd(p.lastChild!, (p.lastChild as Text).length);
+    sentenceRanges = [range];
+    const view = makeView();
+    // Round-trip the range through the CFI, so the overlay gets what was resolved.
+    let resolved: Range | undefined;
+    view.getCFI = vi.fn((_index: number, r?: Range) => {
+      resolved = r;
+      return 'cfi';
+    });
+    view.resolveCFI = vi.fn(() => ({ index: 0, anchor: () => resolved! }));
+    controller = new TTSController(null, view);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.ensureTimeline();
+
+    controller.previewSeekTime(0);
+
+    const { overlayer } = view.renderer.getContents()[0] as { overlayer: { add: Mock } };
+    const [key, previewed] = overlayer.add.mock.calls.at(-1)!;
+    expect(key).toBe('tts-seek-preview');
+    expect(String(previewed)).toBe('彼かれは走った。');
+  });
+
+  test('the seek preview runs along the columns of vertical text', async () => {
+    Object.defineProperty(sectionDoc, 'defaultView', {
+      value: { getComputedStyle: () => ({ writingMode: 'vertical-rl' }) },
+    });
+    const view = makeView();
+    controller = new TTSController(null, view);
+    await controller.init();
+    await controller.initViewTTS(0);
+    await controller.ensureTimeline();
+
+    controller.previewSeekTime(0);
+
+    const { overlayer } = view.renderer.getContents()[0] as { overlayer: { add: Mock } };
+    const [key, , , options] = overlayer.add.mock.calls.at(-1)!;
+    expect(key).toBe('tts-seek-preview');
+    expect(options).toMatchObject({ vertical: true, writingMode: 'vertical-rl' });
+  });
+});
+
+// Web novels break scenes with a "****" paragraph. Foliate enumerates it as a
+// sentence, but nothing speaks it, so it never gets audio. A chapter download
+// leaves it out of the section manifest; listening must agree, or playing a
+// downloaded chapter swaps the manifest and the chapter reads as partly
+// downloaded again.
+describe('TTSController section manifest with a scene break', () => {
+  const SEPARATOR = '****';
+  const VOICE = 'manifest-voice';
+  let controller: TTSController;
+  let registered: Mock;
+
+  beforeEach(async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    sectionDoc = new DOMParser().parseFromString(
+      `<!DOCTYPE html><html lang="en"><body><p>${S0} ${S1}</p><p>${SEPARATOR}</p><p>${S2}</p></body></html>`,
+      'text/html',
+    );
+    const paragraphs = sectionDoc.querySelectorAll('p');
+    const rangeOf = (p: Element, text: string) => {
+      const node = p.firstChild!;
+      const start = node.textContent!.indexOf(text);
+      const range = sectionDoc.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + text.length);
+      return range;
+    };
+    sentenceRanges = [
+      rangeOf(paragraphs[0]!, S0),
+      rangeOf(paragraphs[0]!, S1),
+      rangeOf(paragraphs[1]!, SEPARATOR),
+      rangeOf(paragraphs[2]!, S2),
+    ];
+    controller = new TTSController(null, makeView());
+    await controller.init();
+    await controller.initViewTTS(0);
+    registered = vi.fn();
+    Object.assign(controller.ttsEdgeClient, {
+      registerSectionManifest: registered,
+      canDownload: () => true,
+      warmSentence: vi.fn().mockResolvedValue(true),
+      compactCache: vi.fn().mockResolvedValue(undefined),
+    });
+    vi.mocked(controller.ttsEdgeClient.getVoiceId).mockReturnValue(VOICE);
+  });
+
+  test('listening registers the manifest a chapter download registers', async () => {
+    expect(controller.ttsClient).toBe(controller.ttsEdgeClient);
+    await controller.ensureTimeline();
+    const listened = registered.mock.calls.at(-1)![1];
+
+    // Marks keep their sentence's name; the scene break's has no speech.
+    vi.mocked(parseSSMLMarks).mockReturnValueOnce({
+      plainText: '',
+      marks: [S0, S1, S2].map((text, i) => ({
+        offset: 0,
+        name: ['0', '1', '3'][i]!,
+        text,
+        language: 'en',
+      })),
+    });
+    await controller.getTTSDownloader()!.download([0]);
+    const downloaded = registered.mock.calls.at(-1)![1];
+
+    expect(downloaded).toEqual([
+      { label: '0:0', text: S0 },
+      { label: '0:1', text: S1 },
+      { label: '0:3', text: S2 },
+    ]);
+    expect(listened).toEqual(downloaded);
+  });
+
+  test('a sentence with a Word Lens gloss registers the text a download has', async () => {
+    // Only the view holds glosses: a download's copy of the section has none.
+    const viewDoc = new DOMParser().parseFromString(
+      '<!DOCTYPE html><html lang="en"><body><p>The <ruby class="wl-gloss">opening<rt>first</rt></ruby> line.</p></body></html>',
+      'text/html',
+    );
+    const p = viewDoc.querySelector('p')!;
+    const range = viewDoc.createRange();
+    range.setStart(p.firstChild!, 0);
+    range.setEnd(p.lastChild!, p.lastChild!.textContent!.length);
+    sentenceRanges = [range];
+
+    await controller.ensureTimeline();
+
+    expect(registered.mock.calls.at(-1)![1]).toEqual([{ label: '0:0', text: 'The opening line.' }]);
+  });
+
+  test('cached durations are read once the manifest is registered', async () => {
+    // Until then the cache still lists the section's previous sentences.
+    let registerDone!: () => void;
+    registered.mockReturnValue(new Promise<void>((resolve) => (registerDone = resolve)));
+    const getSectionDurations = vi.fn().mockResolvedValue(new Map());
+    Object.assign(controller.ttsEdgeClient, { getSectionDurations });
+
+    await controller.ensureTimeline();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getSectionDurations).not.toHaveBeenCalled();
+
+    registerDone();
+    await vi.waitFor(() => expect(getSectionDurations).toHaveBeenCalled());
+  });
+
+  test('a sentence after the scene break records at its manifest ordinal', async () => {
+    await controller.ensureTimeline();
+    const manifest: SectionMark[] = registered.mock.calls.at(-1)![1];
+    vi.mocked(controller.view.tts!.setMark).mockReturnValue(sentenceRanges[3]!.cloneRange());
+
+    const located = controller.dispatchSpeakMark({
+      offset: 0,
+      name: '3',
+      text: S2,
+      language: 'en',
+    });
+
+    expect(manifest[located!.ordinal]?.label).toBe('0:3');
+  });
+
+  test('cached durations land on the sentences they were recorded for', async () => {
+    // Ordinal 2 of the manifest is S2, the sentence after the scene break.
+    Object.assign(controller.ttsEdgeClient, {
+      getSectionDurations: vi.fn().mockResolvedValue(new Map([[2, 7]])),
+    });
+    await controller.ensureTimeline();
+
+    await vi.waitFor(() => expect(getMeasuredDuration(VOICE, S2)).toBe(7));
+    expect(getMeasuredDuration(VOICE, SEPARATOR)).toBeUndefined();
   });
 });

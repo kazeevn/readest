@@ -1,4 +1,6 @@
-import { describe, it, expect } from 'vitest';
+// @vitest-environment happy-dom
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { cleanup, renderHook, waitFor } from '@testing-library/react';
 import {
   createTranslationTargetNode,
   getTranslationContextNodes,
@@ -6,8 +8,32 @@ import {
   observeTextNodesByDocument,
   resolveTranslationSourceNodes,
   setSourceVisibility,
+  useTextTranslation,
 } from '@/app/reader/hooks/useTextTranslation';
+import { sanitizeTranslatedMarkup } from '@/app/reader/utils/translationMarkup';
+import { getWordRangeAt } from '@/utils/sel';
 import { walkTextNodes } from '@/utils/walk';
+
+const translate = vi.hoisted(() => vi.fn(async (texts: string[]) => texts.map(() => '我读汉字。')));
+const viewSettings = vi.hoisted(() => ({ translationEnabled: true, translationProvider: 'bing' }));
+const readerState = vi.hoisted(() => ({
+  getViewSettings: () => viewSettings,
+  setIsLoading: () => {},
+}));
+
+vi.mock('@/store/readerStore', () => ({
+  useReaderStore: (selector: (s: typeof readerState) => unknown) => selector(readerState),
+}));
+vi.mock('@/store/bookDataStore', () => ({
+  useBookDataStore: (selector: (s: { getBookData: () => null }) => unknown) =>
+    selector({ getBookData: () => null }),
+}));
+vi.mock('@/store/readerProgressStore', () => ({ useBookProgress: () => null }));
+vi.mock('@/hooks/useTranslator', () => ({ useTranslator: () => ({ translate }) }));
+vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (text: string) => text }));
+vi.mock('@/services/translators', () => ({
+  getTranslators: () => [{ name: 'deepl', answersInHtml: true }],
+}));
 
 describe('groupTextNodesByDocument', () => {
   it('keeps text nodes from separate iframe documents in separate observer groups', () => {
@@ -261,6 +287,21 @@ describe('createTranslationTargetNode', () => {
     expect(wrapper.querySelector('b')?.textContent).toBe('敏捷');
   });
 
+  it('keeps a word whose tags the sanitizer unwrapped in one text node', () => {
+    const content = sanitizeTranslatedMarkup('Captain Ne<div>mo</div> smiled.', new Set());
+    const wrapper = createTranslationTargetNode({
+      content: content!,
+      lang: 'en',
+      targetBlockClassName: 'translation-target-block',
+      hidden: false,
+      widthLineBreak: false,
+    });
+
+    // A long-press or double-tap on "Ne" selects the word under it.
+    const text = wrapper.firstChild!;
+    expect(getWordRangeAt(text, text.textContent!.indexOf('Ne'))?.toString()).toBe('Nemo');
+  });
+
   it('marks the wrapper hidden when hidden is true', () => {
     const wrapper = createTranslationTargetNode({
       translatedText: 'مرحبا',
@@ -283,5 +324,320 @@ describe('createTranslationTargetNode', () => {
     });
 
     expect(wrapper.firstChild?.nodeName).toBe('BR');
+  });
+});
+
+describe('useTextTranslation', () => {
+  // Without vitest globals, Testing Library does not unmount between tests. A
+  // hook left mounted keeps its 50 ms batch timer alive past the file's jsdom
+  // teardown, where it throws `Node is not defined` (#7125).
+  afterEach(cleanup);
+
+  it('sends the translator the base text without the ruby readings', async () => {
+    let onIntersect: IntersectionObserverCallback = () => {};
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const view = document.createElement('div');
+    view.innerHTML = '<p>私は<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。</p>';
+    const paragraph = view.querySelector('p')!;
+
+    renderHook(() => useTextTranslation('book-1', view));
+    onIntersect(
+      [{ isIntersecting: true, target: paragraph } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await waitFor(() => expect(translate).toHaveBeenCalled());
+    expect(translate).toHaveBeenCalledWith(['私は漢字を読む。']);
+    vi.unstubAllGlobals();
+  });
+
+  // Draws one paragraph's translation and returns the drawn text.
+  const drawTranslation = async (provider: string, reply: string) => {
+    let onIntersect: IntersectionObserverCallback = () => {};
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    viewSettings.translationProvider = provider;
+    translate.mockImplementationOnce(async () => [reply]);
+    const view = document.createElement('div');
+    view.innerHTML = '<p>I guess that&#39;s just R&amp;D.</p>';
+    const paragraph = view.querySelector('p')!;
+    try {
+      renderHook(() => useTextTranslation('book-1', view));
+      onIntersect(
+        [{ isIntersecting: true, target: paragraph } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await waitFor(() => expect(paragraph.querySelector('.translation-target')).not.toBeNull());
+      const target = paragraph.querySelector('.translation-target')!;
+      expect(target.querySelector('b, i')).toBeNull();
+      return target.textContent;
+    } finally {
+      viewSettings.translationProvider = 'bing';
+      vi.unstubAllGlobals();
+    }
+  };
+
+  // #8721: Readest's DeepL service answers in HTML, `c&#39;est` for `c'est`. The
+  // plain-text path inserted that string as text, so the entity showed literally.
+  it('decodes a plain-text reply from a provider that answers in HTML', async () => {
+    const drawn = await drawTranslation(
+      'deepl',
+      'Je suppose que c&#39;est &quot;juste&quot; R&amp;D, &lt;b&gt; ou <i>pas</i>.',
+    );
+    expect(drawn).toBe('Je suppose que c\'est "juste" R&D, <b> ou <i>pas</i>.');
+  });
+
+  // A plain-text reply is text: decoding it would turn `&not…` into `¬…` and
+  // `&amp;` into `&`.
+  it('draws a reply from a plain-text provider as it came', async () => {
+    const reply = 'Voir https://example.com/?a=1&notebook=2 et &amp; &copy2026.';
+    expect(await drawTranslation('bing', reply)).toBe(reply);
+  });
+
+  it('drops the DOM work when a translation resolves after unmount', async () => {
+    let resolveTranslation: ((texts: string[]) => void) | undefined;
+    translate.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveTranslation = resolve;
+        }),
+    );
+    let onIntersect: IntersectionObserverCallback = () => {};
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const view = document.createElement('div');
+    view.innerHTML = '<p>Source paragraph.</p>';
+    const paragraph = view.querySelector('p')!;
+    document.body.appendChild(view);
+
+    const { unmount } = renderHook(() => useTextTranslation('book-1', view));
+    onIntersect(
+      [{ isIntersecting: true, target: paragraph } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await waitFor(() => expect(translate).toHaveBeenCalled());
+
+    unmount();
+    resolveTranslation!(['Translated paragraph.']);
+    // Long enough for a batch timer scheduled after the cleanup to run.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    expect(paragraph.querySelector('.translation-target')).toBeNull();
+    expect(paragraph.classList.contains('translation-source')).toBe(false);
+
+    view.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { intersectDuringReset: false },
+    { intersectDuringReset: true },
+  ])('discards a previous language after a reset ($intersectDuringReset)', async ({
+    intersectDuringReset,
+  }) => {
+    const getViewSettings = readerState.getViewSettings;
+    let settings = { ...viewSettings, translateTargetLang: 'fr' };
+    readerState.getViewSettings = () => settings;
+    let resolveFrench!: (texts: string[]) => void;
+    let resolveSpanish!: (texts: string[]) => void;
+    translate
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveFrench = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveSpanish = resolve)));
+
+    let onIntersect!: IntersectionObserverCallback;
+    let observerCount = 0;
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+          observerCount++;
+        }
+        observe() {
+          if (intersectDuringReset && observerCount === 2) showParagraph();
+        }
+        disconnect() {}
+      },
+    );
+    const view = document.createElement('div');
+    view.innerHTML = '<p>Source paragraph.</p>';
+    const paragraph = view.querySelector('p')!;
+    const showParagraph = () =>
+      onIntersect(
+        [{ isIntersecting: true, target: paragraph } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+
+    try {
+      vi.useFakeTimers();
+      const { rerender } = renderHook(() => useTextTranslation('book-1', view));
+      showParagraph();
+      settings = { ...settings, translateTargetLang: 'es' };
+      rerender();
+      if (!intersectDuringReset) showParagraph();
+
+      resolveFrench(['Paragraphe traduit.']);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(paragraph.querySelector('.translation-target')).toBeNull();
+
+      resolveSpanish(['Párrafo traducido.']);
+      await vi.advanceTimersByTimeAsync(50);
+      const target = paragraph.querySelector('.translation-target');
+      expect(target?.textContent).toBe('Párrafo traducido.');
+      expect(target?.getAttribute('lang')).toBe('es');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      readerState.getViewSettings = getViewSettings;
+    }
+  });
+
+  it('cancels a queued batch on unmount when translation was enabled after mount', async () => {
+    const getViewSettings = readerState.getViewSettings;
+    let settings = { ...viewSettings, translationEnabled: false };
+    readerState.getViewSettings = () => settings;
+    let onIntersect: IntersectionObserverCallback = () => {};
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const view = document.createElement('div');
+    view.innerHTML = '<p>Source paragraph.</p>';
+    const paragraph = view.querySelector('p')!;
+    document.body.appendChild(view);
+
+    // Off at mount, so the `[view]` effect registers no cleanup.
+    const { rerender, unmount } = renderHook(() => useTextTranslation('book-1', view));
+    settings = { ...viewSettings, translationEnabled: true };
+    rerender();
+    onIntersect(
+      [{ isIntersecting: true, target: paragraph } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await waitFor(() => expect(translate).toHaveBeenCalled());
+    // Let the translation resolve and queue its batch, well inside the 50 ms window.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    unmount();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    expect(paragraph.querySelector('.translation-target')).toBeNull();
+
+    view.remove();
+    readerState.getViewSettings = getViewSettings;
+    vi.unstubAllGlobals();
+  });
+
+  it('disconnects its observers on unmount when translation was enabled after mount', () => {
+    const getViewSettings = readerState.getViewSettings;
+    let settings = { ...viewSettings, translationEnabled: false };
+    readerState.getViewSettings = () => settings;
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    const view = document.createElement('div');
+    view.innerHTML = '<p>Source paragraph.</p>';
+    document.body.appendChild(view);
+
+    // Off at mount, so the `[view]` effect registers no cleanup.
+    const { rerender, unmount } = renderHook(() => useTextTranslation('book-1', view));
+    settings = { ...viewSettings, translationEnabled: true };
+    rerender();
+    unmount();
+
+    expect(disconnect).toHaveBeenCalled();
+
+    view.remove();
+    readerState.getViewSettings = getViewSettings;
+    vi.unstubAllGlobals();
+  });
+
+  it('starts no queued translations after unmount when translation was enabled after mount', async () => {
+    const getViewSettings = readerState.getViewSettings;
+    let settings = { ...viewSettings, translationEnabled: false };
+    readerState.getViewSettings = () => settings;
+    const original = translate.getMockImplementation()!;
+    const resolvers: Array<() => void> = [];
+    translate.mockImplementation(
+      (texts: string[]) =>
+        new Promise<string[]>((resolve) => {
+          resolvers.push(() => resolve(texts.map(() => 'Translated.')));
+        }),
+    );
+    let onIntersect: IntersectionObserverCallback = () => {};
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          onIntersect = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const view = document.createElement('div');
+    // More paragraphs than the 5 in flight, so some wait in the queue.
+    view.innerHTML = Array.from({ length: 8 }, (_, i) => `<p>Paragraph ${i}.</p>`).join('');
+    document.body.appendChild(view);
+    const before = translate.mock.calls.length;
+
+    // Off at mount, so the `[view]` effect registers no cleanup.
+    const { rerender, unmount } = renderHook(() => useTextTranslation('book-1', view));
+    settings = { ...viewSettings, translationEnabled: true };
+    rerender();
+    onIntersect(
+      Array.from(view.querySelectorAll('p')).map(
+        (target) => ({ isIntersecting: true, target }) as unknown as IntersectionObserverEntry,
+      ),
+      {} as IntersectionObserver,
+    );
+    expect(translate.mock.calls.length - before).toBe(5);
+
+    unmount();
+    resolvers.forEach((resolve) => resolve());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(translate.mock.calls.length - before).toBe(5);
+
+    translate.mockImplementation(original);
+    view.remove();
+    readerState.getViewSettings = getViewSettings;
+    vi.unstubAllGlobals();
   });
 });

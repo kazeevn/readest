@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, expect, it, vi } from 'vitest';
 
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
@@ -81,6 +82,48 @@ describe('BufferedTTSClient over custom TTS services', () => {
     for (const lang of ['en', 'ja', 'es']) {
       expect(await client.getVoiceIdFromLang(lang)).toBe('a:onyx');
     }
+  });
+
+  it('follows a saved ElevenLabs voice to its replacement once it is no longer offered', async () => {
+    const george = 'el:JBFqnCBsd6RMkjVDRZzb';
+    const chosen = async (response: () => Response) => {
+      localStorage.clear();
+      fetchMock.mockImplementationOnce(async () => response());
+      const provider = new OpenAICompatibleSpeechProvider(
+        () => [{ ...service('el'), baseUrl: 'https://api.elevenlabs.io/v1', apiKey: 'key' }],
+        async () => true,
+      );
+      const store = { get: async () => null, put: async () => {} };
+      const client = new BufferedTTSClient(new CachingProvider(provider, store));
+      await client.init();
+      TTSUtils.setPreferredVoice(client.name, MULTILINGUAL_LANG, george);
+      return client.getVoiceIdFromLang('en');
+    };
+    // The list can't be read: George's replacement, not the first voice.
+    expect(await chosen(() => new Response('missing_permissions', { status: 401 }))).toBe(
+      'el:6WwXjDDEMyNmFG95zycZ',
+    );
+    // The account still lists George.
+    const listed = [{ voice_id: 'other' }, { voice_id: 'JBFqnCBsd6RMkjVDRZzb', name: 'George' }];
+    expect(await chosen(() => Response.json({ voices: listed }))).toBe(george);
+    localStorage.clear();
+  });
+
+  it('sends the text as the book shows it, not escaped for SSML', async () => {
+    const provider = new OpenAICompatibleSpeechProvider(
+      () => [service('a')],
+      async () => true,
+    );
+    const client = new BufferedTTSClient(provider);
+    await client.init();
+    fetchMock.mockClear();
+    fetchMock.mockImplementationOnce(async () => new Response(new ArrayBuffer(8)));
+    const ssml =
+      '<speak xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en">' +
+      '<mark name="0"/>Tom &amp; Jerry ran back to the &lt;old&gt; camp.</speak>';
+    for await (const _ of client.speak(ssml, new AbortController().signal, true));
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(JSON.parse(init.body).input).toBe('Tom & Jerry ran back to the <old> camp.');
   });
 
   it('is unavailable without premium', async () => {

@@ -22,7 +22,14 @@ export const HANDWRITING_COLORS = [
  * Pen widths as a fraction of page width. The stored value is normalized, so
  * the same setting reads the same relative thickness on any page size.
  */
-export const HANDWRITING_WIDTHS = [0.004, DEFAULT_HANDWRITING_WIDTH, 0.01, 0.016] as const;
+export const HANDWRITING_WIDTHS = [0.0005, DEFAULT_HANDWRITING_WIDTH, 0.01, 0.016] as const;
+
+/**
+ * Widest page (CSS px) a pen width grows with. Text doesn't grow with the
+ * window, so past this the pen keeps its size on screen: on a desktop page
+ * the finest pen stays a fine line instead of several px wide (#7094).
+ */
+export const PEN_MAX_SCALING_WIDTH = 600;
 
 /**
  * A pen draws opaque ink that follows pressure; a marker draws a broad,
@@ -62,16 +69,55 @@ export interface InkStroke {
   anchor?: string;
   /** How a pinned stroke morphs on relayout (see anchor.ts); rigid when absent. */
   shape?: InkShape;
+  /** A margin note: how far the text's edge on its side was from its anchor, in line heights. */
+  edge?: number;
+  /**
+   * A line or arrow (`link`): what its far end is on, as `anchor` is what its
+   * near one is on. `at` is that end from the content's box and `ends` are both
+   * as `points` has them; in a margin, `edge` is as above and the end goes with
+   * the note bound to the same character. An arrow's head has the `slant` its
+   * line came to it at: the angle from the straight way between the ends.
+   */
+  to?: {
+    anchor: string;
+    edge?: number;
+    at: InkPoint;
+    ends: [InkPoint, InkPoint];
+    slant?: number;
+  };
   /** Fixed layout: the page (section index) the stroke is drawn on. */
   page?: number;
-  /** In memory only: the drawing session (ink annotation id) it belongs to. */
+  /**
+   * Fixed layout: `points` are fractions of the stroke's own `page`. Without
+   * it they are of what was on screen when it was drawn, in a two-page view
+   * both pages together.
+   */
+  space?: 'page';
+  /** When it was drawn or last changed (epoch ms); absent on ink from before stroke merging. */
+  t?: number;
+  /** In memory only: the drawing (ink annotation id) it belongs to. */
   session?: string;
   points: InkPoint[];
 }
 
+/**
+ * What a drawing keeps beside its strokes, so copies changed on two devices
+ * merge stroke by stroke (see inkMerge.ts). A drawing without it was last
+ * saved by an app that replaces it whole.
+ */
+export interface InkMeta {
+  /** When each erased stroke was erased, by stroke id. */
+  erased?: Record<string, number>;
+  /** When the whole drawing was last deleted; strokes no newer are gone. */
+  cleared?: number;
+  /** The width a margin note is wrapped to, in its own units, and when it was set. */
+  wrap?: { width: number; t: number };
+  /** Fixed layout: the page's height over its width, for a preview of the drawing. */
+  ratio?: number;
+}
+
 export interface InkPage {
   strokes: InkStroke[];
-  updatedAt: number;
 }
 
 // A sample whose pressure strays this far from the line through its

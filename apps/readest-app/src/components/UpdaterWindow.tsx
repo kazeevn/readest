@@ -80,6 +80,11 @@ const TAURI_UPDATER_KEYS = new Set([
   'windows-aarch64',
 ]);
 
+// An e-ink panel shows only a couple of frames a second, so on e-ink the
+// download readout moves at most this often, in one jump shared by the bar and
+// the byte count.
+const EINK_PROGRESS_INTERVAL_MS = 500;
+
 export const UpdaterContent = ({
   latestVersion,
   lastVersion,
@@ -116,6 +121,7 @@ export const UpdaterContent = ({
   const [downloaded, setDownloaded] = useState<number | null>(null);
   const [isMounted, setIsMounted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   useEffect(() => {
     setTargetLang(getLocale());
@@ -326,7 +332,7 @@ export const UpdaterContent = ({
           });
           return;
         }
-        // Windows-portable / Linux-AppImage / Android: download, verify, install.
+        // Windows-portable / Linux-AppImage / Android / e-reader: download, verify, install.
         const fileName = n.url.split('/').pop() || `Readest_${n.version}`;
         let filePath: string;
         if (n.platformKey.includes('portable')) {
@@ -338,6 +344,12 @@ export const UpdaterContent = ({
           filePath = await appService!.resolveFilePath(fileName, 'Cache');
         }
         await downloadWithProgress(n.url, filePath, onEvent);
+        if (window.__READEST_PACKAGE) {
+          // Readest Lite checks the signature itself, installs and starts again:
+          // this only ever returns to say that it failed.
+          await invoke('install_update', { path: filePath, signature: n.signature });
+          return;
+        }
         const ok = await verifyUpdateSignature(filePath, n.signature, READEST_UPDATER_PUBKEY);
         if (!ok) {
           console.error('Nightly signature verification failed; aborting install');
@@ -481,7 +493,11 @@ export const UpdaterContent = ({
     let downloaded = 0;
     let contentLength = 0;
     let lastLogged = 0;
+    let lastShownAt = 0;
+    // The attribute the e-ink styles key on, so the two cannot disagree.
+    const isEink = document.documentElement.dataset['eink'] === 'true';
     setProgress(0);
+    setDownloadError(null);
     setIsDownloading(true);
     try {
       await update.downloadAndInstall?.((event) => {
@@ -492,11 +508,15 @@ export const UpdaterContent = ({
             break;
           case 'Progress':
             downloaded += event.data.chunkLength;
-            setDownloaded(downloaded);
             // Guard against a 0 total (server omitted Content-Length): keep the
             // bar at an indeterminate 0% instead of NaN/Infinity.
             const percent = contentLength > 0 ? Math.floor((downloaded / contentLength) * 100) : 0;
-            setProgress(percent);
+            const now = Date.now();
+            if (!isEink || now - lastShownAt >= EINK_PROGRESS_INTERVAL_MS) {
+              lastShownAt = now;
+              setDownloaded(downloaded);
+              setProgress(percent);
+            }
             if (downloaded - lastLogged >= 1 * 1024 * 1024) {
               console.log(`downloaded ${downloaded} bytes from ${contentLength}`);
               lastLogged = downloaded;
@@ -514,7 +534,9 @@ export const UpdaterContent = ({
       }
     } catch (error) {
       console.error('Failed to download and install update:', error);
-      setError(_('Failed to download and install update'));
+      // Keep the update on screen so the reader can retry.
+      setProgress(null);
+      setDownloadError(_('Failed to download and install update'));
     } finally {
       setIsDownloading(false);
     }
@@ -558,6 +580,9 @@ export const UpdaterContent = ({
               <p className='mb-2'>{_('Download and install now?')}</p>
 
               <div className='flex w-full flex-row items-center justify-end gap-4'>
+                {downloadError && (
+                  <p className='text-error grow text-sm font-bold'>{downloadError}</p>
+                )}
                 {progress !== null && (
                   <div className='flex grow flex-col'>
                     <progress
@@ -575,7 +600,9 @@ export const UpdaterContent = ({
                               ? `${Math.floor(contentLength / 1024 / 1024)} MB`
                               : '0 MB',
                           })
-                        : _('Download finished')}
+                        : window.__READEST_PACKAGE
+                          ? _('Installing…')
+                          : _('Download finished')}
                     </p>
                   </div>
                 )}
@@ -583,8 +610,10 @@ export const UpdaterContent = ({
                 <div className={clsx('card-actions', isDownloading && 'hidden sm:flex')}>
                   <button
                     className={clsx(
-                      'btn btn-warning text-base-100 px-6 font-bold',
-                      (!update || isDownloading) && 'btn-disabled',
+                      'btn btn-warning px-6 font-bold',
+                      // The dialog's one action: solid ink on e-ink while it
+                      // can be pressed, like the delete confirmation.
+                      !update || isDownloading ? 'btn-disabled' : 'eink-contrast',
                     )}
                     onClick={handleDownloadInstall}
                   >
@@ -675,6 +704,9 @@ export const UpdaterContent = ({
   );
 };
 
+// A page still loading has no window yet: what it should show waits for it.
+let pendingEvent: CustomEvent | null = null;
+
 export const setUpdaterWindowVisible = (
   visible: boolean,
   latestVersion: string,
@@ -682,13 +714,12 @@ export const setUpdaterWindowVisible = (
   checkUpdate = true,
   nightlyUpdate?: ResolvedNightlyUpdate,
 ) => {
+  const event = new CustomEvent('setDialogVisibility', {
+    detail: { visible, latestVersion, lastVersion, checkUpdate, nightlyUpdate },
+  });
   const dialog = document.getElementById('updater_window');
-  if (dialog) {
-    const event = new CustomEvent('setDialogVisibility', {
-      detail: { visible, latestVersion, lastVersion, checkUpdate, nightlyUpdate },
-    });
-    dialog.dispatchEvent(event);
-  }
+  if (dialog) dialog.dispatchEvent(event);
+  else pendingEvent = event;
 };
 
 export const UpdaterWindow = () => {
@@ -717,6 +748,8 @@ export const UpdaterWindow = () => {
     if (el) {
       el.addEventListener('setDialogVisibility', handleCustomEvent as EventListener);
     }
+    if (pendingEvent) handleCustomEvent(pendingEvent);
+    pendingEvent = null;
 
     return () => {
       if (el) {

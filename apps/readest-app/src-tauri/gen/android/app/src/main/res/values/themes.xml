@@ -10,5 +10,8 @@
     <item name="android:windowDrawsSystemBarBackgrounds">true</item>
     <item name="android:fitsSystemWindows">false</item>
     <item name="android:windowActionBar">false</item>
+    <!-- WebView reads prefers-color-scheme from this flag. The Xteink S4's empty
+         Theme.Material.Light leaves it false, so Readest opened dark there. -->
+    <item name="android:isLightTheme" tools:targetApi="29">true</item>
   </style>
 </resources>

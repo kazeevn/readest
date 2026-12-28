@@ -7,17 +7,20 @@ import { PiSun as ColorIcon } from 'react-icons/pi';
 import { MdOutlineHeadphones as TTSIcon } from 'react-icons/md';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
+import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import Button from '@/components/Button';
 import { Insets } from '@/types/misc';
+import { ANDROID_BOTTOM_INSET } from './utils';
 
 interface NavigationBarProps {
   bookKey: string;
   actionTab: string;
   gridInsets: Insets;
   forceMobileLayout: boolean;
+  hasFontPanel: boolean;
   // Keeps the row clear of iPhone Duo's side status strip (#6307).
   insetStyle?: React.CSSProperties;
   onSetActionTab: (tab: string) => void;
@@ -28,14 +31,17 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
   actionTab,
   gridInsets,
   forceMobileLayout,
+  hasFontPanel,
   insetStyle,
   onSetActionTab,
 }) => {
   const isMobile = forceMobileLayout || window.innerWidth < 640 || window.innerHeight < 640;
   const _ = useTranslation();
   const { appService } = useEnv();
-  const { getViewState } = useReaderStore();
-  const { isSideBarVisible, isSideBarPinned } = useSidebarStore();
+  const getViewState = useReaderStore((s) => s.getViewState);
+  useBookViewState(bookKey);
+  const isSideBarVisible = useSidebarStore((s) => s.isSideBarVisible);
+  const isSideBarPinned = useSidebarStore((s) => s.isSideBarPinned);
 
   const viewState = getViewState(bookKey);
   const tocIconSize = useResponsiveSize(23);
@@ -51,7 +57,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
       )}
       style={{
         paddingBottom: appService?.isAndroidApp
-          ? `calc(env(safe-area-inset-bottom) + 16px)`
+          ? `calc(${ANDROID_BOTTOM_INSET} + 16px)`
           : navPadding,
         ...insetStyle,
       }}
@@ -73,13 +79,18 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
         onClick={() => onSetActionTab('progress')}
       />
-      <Button
-        label={_('Font & Layout')}
-        icon={
-          <FontIcon size={fontIconSize} className={clsx(actionTab === 'font' && 'text-blue-500')} />
-        }
-        onClick={() => onSetActionTab('font')}
-      />
+      {hasFontPanel && (
+        <Button
+          label={_('Font & Layout')}
+          icon={
+            <FontIcon
+              size={fontIconSize}
+              className={clsx(actionTab === 'font' && 'text-blue-500')}
+            />
+          }
+          onClick={() => onSetActionTab('font')}
+        />
+      )}
       <Button
         label={_('Speak')}
         icon={<TTSIcon className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}

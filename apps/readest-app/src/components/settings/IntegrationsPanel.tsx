@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import React, { useEffect, useState } from 'react';
 import { MdChevronRight } from 'react-icons/md';
+import { PiSparkle } from 'react-icons/pi';
 import {
   RiBookOpenLine,
   RiPlanetLine,
@@ -8,7 +9,10 @@ import {
   RiBookReadLine,
   RiBook3Line,
   RiBookmark3Line,
+  RiBookMarkedLine,
+  RiBookletLine,
   RiFileList3Line,
+  RiMarkdownLine,
   RiDiscordLine,
   RiSendPlaneLine,
   RiWifiLine,
@@ -17,14 +21,17 @@ import {
   RiDatabase2Line,
   RiGoogleLine,
   RiMicrosoftLine,
+  RiDropboxLine,
   RiAppleLine,
   RiHeadphoneLine,
+  RiBookShelfLine,
+  RiAlertLine,
+  RiInformationLine,
 } from 'react-icons/ri';
 import { useAppRouter } from '@/hooks/useAppRouter';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useTranslation } from '@/hooks/useTranslation';
-import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useCustomOPDSStore } from '@/store/customOPDSStore';
@@ -35,6 +42,7 @@ import { CatalogManager } from '@/app/opds/components/CatalogManager';
 import { saveSysSettings } from '@/helpers/settings';
 import { isCloudSyncAllowed } from '@/utils/access';
 import { isTauriAppPlatform, isWebAppPlatform } from '@/services/environment';
+import { canSignInToAniList } from '@/services/anilist/anilistOAuth';
 import {
   getLocalSendAlias,
   isLocalSendEnabled,
@@ -48,17 +56,22 @@ import { navigateToLogin, navigateToProfile } from '@/utils/nav';
 import { eventDispatcher } from '@/utils/event';
 import ABSForm from './integrations/ABSForm';
 import BookOrbitForm from './integrations/BookOrbitForm';
+import GrimmoryForm from './integrations/GrimmoryForm';
 import KOSyncForm from './integrations/KOSyncForm';
 import ReadwiseForm from './integrations/ReadwiseForm';
 import HardcoverForm from './integrations/HardcoverForm';
 import PageboundForm from './integrations/PageboundForm';
+import NeoDBForm from './integrations/NeoDBForm';
+import AniListForm from './integrations/AniListForm';
 import NotionForm from './integrations/NotionForm';
+import ObsidianForm from './integrations/ObsidianForm';
 import SendToReadestForm from './integrations/SendToReadestForm';
 import LocalSendForm from './integrations/LocalSendForm';
 import WebDAVForm from './integrations/WebDAVForm';
 import GoogleDriveForm from './integrations/GoogleDriveForm';
 import OneDriveForm from './integrations/OneDriveForm';
 import ICloudForm from './integrations/ICloudForm';
+import DropboxForm from './integrations/DropboxForm';
 import S3Form from './integrations/S3Form';
 import { persistCloudProviderEnabled } from './integrations/cloudSync';
 import {
@@ -76,26 +89,38 @@ import {
 } from '@/services/sync/cloudSyncProvider';
 import type { FileSyncBackendKind } from '@/services/sync/file/providerRegistry';
 import { canBackendRun } from '@/services/sync/file/runLibrarySync';
+import { getConnectorHealth } from '@/services/sync/dataFlow/log';
+import DataFlowPage from './integrations/DataFlowPage';
+import { useFlowConnectors, useFlowState } from './integrations/useFlowConnectors';
+import AIServices from './AIServices';
+import AIServicesRow from './AIServicesRow';
 import SubPageHeader from './SubPageHeader';
 import { BoxedList, NavigationRow, SectionTitle, SettingLabel, Tips } from './primitives';
 
 type SubPage =
   | 'kosync'
   | 'bookorbit'
+  | 'grimmory'
   | 'webdav'
   | 'gdrive'
   | 's3'
   | 'onedrive'
   | 'icloud'
+  | 'dropbox'
   | 'readest-cloud'
   | 'readwise'
   | 'hardcover'
   | 'pagebound'
+  | 'neodb'
+  | 'anilist'
   | 'notion'
+  | 'obsidian'
   | 'opds'
   | 'audiobookshelf'
   | 'send'
   | 'localsend'
+  | 'ai-services'
+  | 'data-flow'
   | null;
 
 /**
@@ -144,6 +169,8 @@ const IntegrationsPanel: React.FC = () => {
   const onedriveLastError = useFileSyncStore((s) => s.lastErrorByKind.onedrive);
   const isICloudSyncing = useFileSyncStore((s) => s.byKind.icloud?.isSyncing ?? false);
   const icloudLastError = useFileSyncStore((s) => s.lastErrorByKind.icloud);
+  const isDropboxSyncing = useFileSyncStore((s) => s.byKind.dropbox?.isSyncing ?? false);
+  const dropboxLastError = useFileSyncStore((s) => s.lastErrorByKind.dropbox);
   // "Configured" for iCloud = the container is reachable (an entitled build
   // with an iCloud session). Probed once; Apple Tauri platforms only.
   const [icloudAvailable, setICloudAvailable] = useState(false);
@@ -168,6 +195,15 @@ const IntegrationsPanel: React.FC = () => {
     : undefined;
 
   const [subPage, setSubPage] = useState<SubPage>(null);
+  // Signed out goes straight to sign-in: /user would show "Loading profile..."
+  // before bouncing to /auth (#7755).
+  const openPremiumProvider = (page: SubPage) => {
+    if (isCloudSyncPremium) setSubPage(page);
+    else if (user) navigateToProfile(router);
+    else navigateToLogin(router);
+  };
+  const flowConnectors = useFlowConnectors();
+  const flowState = useFlowState();
 
   // Hydrate the OPDS store from settings so the row's catalog count is
   // accurate on first open. Without this the store starts empty and the
@@ -183,20 +219,6 @@ const IntegrationsPanel: React.FC = () => {
   useEffect(() => {
     void useABSServerStore.getState().loadABSServers(envConfig);
   }, [envConfig]);
-
-  // Android Back / Esc: when any integrations sub-page (KOSync, WebDAV,
-  // Readwise, Hardcover, OPDS, Send-to-Readest) is open, intercept and
-  // step back to the integrations list instead of letting <Dialog>'s
-  // listener close the whole Settings dialog. The hook registers its
-  // sync `native-key-down` listener *after* <Dialog>'s, and
-  // `dispatchSync` walks listeners LIFO — so this one claims Back first
-  // when enabled and `return true` consumes the event. When subPage is
-  // null the hook is disabled and Back falls through to close the dialog
-  // as before.
-  useKeyDownActions({
-    enabled: subPage !== null,
-    onCancel: () => setSubPage(null),
-  });
 
   const toggleDiscordPresence = () => {
     const discordRichPresenceEnabled = !settings.discordRichPresenceEnabled;
@@ -218,6 +240,7 @@ const IntegrationsPanel: React.FC = () => {
       requestedSubPage === 's3' ||
       requestedSubPage === 'onedrive' ||
       requestedSubPage === 'icloud' ||
+      requestedSubPage === 'dropbox' ||
       requestedSubPage === 'cloudsync';
     // Cloud-sync sub-pages are premium-gated. If the plan is still loading, wait
     // (don't consume the request); once known, only honor it for paid plans.
@@ -229,14 +252,18 @@ const IntegrationsPanel: React.FC = () => {
     if (
       requestedSubPage === 'kosync' ||
       requestedSubPage === 'bookorbit' ||
+      requestedSubPage === 'grimmory' ||
       requestedSubPage === 'webdav' ||
       requestedSubPage === 'gdrive' ||
       requestedSubPage === 's3' ||
       requestedSubPage === 'onedrive' ||
       requestedSubPage === 'icloud' ||
+      requestedSubPage === 'dropbox' ||
       requestedSubPage === 'readwise' ||
       requestedSubPage === 'hardcover' ||
       requestedSubPage === 'pagebound' ||
+      requestedSubPage === 'neodb' ||
+      requestedSubPage === 'anilist' ||
       requestedSubPage === 'notion' ||
       requestedSubPage === 'opds' ||
       requestedSubPage === 'audiobookshelf' ||
@@ -261,6 +288,8 @@ const IntegrationsPanel: React.FC = () => {
         <KOSyncForm onBack={() => setSubPage(null)} />
       </div>
     );
+  if (subPage === 'ai-services')
+    return <AIServices parentLabel={_('Integrations')} onBack={() => setSubPage(null)} />;
   if (subPage === 'localsend')
     return (
       <div className='my-4 w-full'>
@@ -271,6 +300,12 @@ const IntegrationsPanel: React.FC = () => {
     return (
       <div className='my-4 w-full'>
         <BookOrbitForm onBack={() => setSubPage(null)} />
+      </div>
+    );
+  if (subPage === 'grimmory')
+    return (
+      <div className='my-4 w-full'>
+        <GrimmoryForm onBack={() => setSubPage(null)} />
       </div>
     );
   if (subPage === 'webdav')
@@ -437,6 +472,34 @@ const IntegrationsPanel: React.FC = () => {
         )}
       </div>
     );
+  if (subPage === 'dropbox')
+    return (
+      <div className='my-4 w-full'>
+        <SubPageHeader
+          parentLabel={_('Integrations')}
+          currentLabel={_('Dropbox')}
+          description={_('Sync your library, reading progress, and highlights with your Dropbox.')}
+          onBack={() => setSubPage(null)}
+        />
+        <DropboxForm />
+        {settings.dropbox?.enabled && (
+          <div className='mt-5'>
+            <Tips>
+              <li>
+                {_('{{provider}} keeps a full copy of your books, progress, and annotations.', {
+                  provider: _('Dropbox'),
+                })}
+              </li>
+              <li>
+                {_(
+                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                )}
+              </li>
+            </Tips>
+          </div>
+        )}
+      </div>
+    );
   if (subPage === 'readest-cloud')
     return (
       <div className='my-4 w-full'>
@@ -473,10 +536,28 @@ const IntegrationsPanel: React.FC = () => {
         <PageboundForm onBack={() => setSubPage(null)} />
       </div>
     );
+  if (subPage === 'neodb')
+    return (
+      <div className='my-4 w-full'>
+        <NeoDBForm onBack={() => setSubPage(null)} />
+      </div>
+    );
+  if (subPage === 'anilist')
+    return (
+      <div className='my-4 w-full'>
+        <AniListForm onBack={() => setSubPage(null)} />
+      </div>
+    );
   if (subPage === 'notion')
     return (
       <div className='my-4 w-full'>
         <NotionForm onBack={() => setSubPage(null)} />
+      </div>
+    );
+  if (subPage === 'obsidian')
+    return (
+      <div className='my-4 w-full'>
+        <ObsidianForm onBack={() => setSubPage(null)} />
       </div>
     );
   if (subPage === 'opds')
@@ -497,12 +578,23 @@ const IntegrationsPanel: React.FC = () => {
         <ABSForm onBack={() => setSubPage(null)} />
       </div>
     );
+  if (subPage === 'data-flow')
+    return <DataFlowPage onBack={() => setSubPage(null)} onOpenSettings={setSubPage} />;
+
   if (subPage === 'send')
     return (
       <div className='my-4 w-full'>
         <SendToReadestForm onBack={() => setSubPage(null)} />
       </div>
     );
+
+  const flowProblems = flowConnectors.filter(
+    ({ id }) => getConnectorHealth(flowState, id) === 'failed',
+  ).length;
+  const flowLabel =
+    flowProblems > 0
+      ? `${_('Data Flow')}: ${_('Needs attention')}: ${flowProblems}`
+      : _('Data Flow');
 
   const koSyncStatus = settings.kosync?.enabled
     ? settings.kosync.username
@@ -516,19 +608,33 @@ const IntegrationsPanel: React.FC = () => {
       : _('Connected')
     : _('Not connected');
 
+  const grimmoryStatus = settings.grimmory?.enabled
+    ? _('Connected as {{user}}', { user: settings.grimmory.username })
+    : _('Not connected');
+
   const readwiseStatus = settings.readwise?.enabled ? _('Connected') : _('Not connected');
   const hardcoverStatus = settings.hardcover?.enabled ? _('Connected') : _('Not connected');
   const pageboundStatus =
     settings.pagebound?.enabled && settings.pagebound.refreshToken
       ? _('Connected')
       : _('Not connected');
+  const neodbStatus =
+    settings.neodb?.enabled && settings.neodb.accessToken
+      ? _('Connected as {{user}}', { user: settings.neodb.username })
+      : _('Not connected');
+  const anilistStatus =
+    settings.anilist?.enabled && settings.anilist.accessToken
+      ? _('Connected as {{user}}', { user: settings.anilist.username })
+      : _('Not connected');
   const notionStatus =
     settings.notion?.enabled && settings.notion.accessToken && settings.notion.databaseId
       ? _('Connected')
       : _('Not connected');
+  const obsidianStatus =
+    settings.obsidian?.enabled && settings.obsidian.folder ? _('On') : _('Off');
 
   // Cloud sync providers are independently selectable (#5062): any subset of
-  // {Readest Cloud, WebDAV, Google Drive, S3, OneDrive, iCloud} can sync the
+  // {Readest Cloud, WebDAV, Google Drive, S3, OneDrive, iCloud, Dropbox} can sync the
   // library at once. A "configured" third-party provider (WebDAV creds / a Drive
   // token) can be switched on inline; an unconfigured one must be opened to
   // connect.
@@ -590,6 +696,8 @@ const IntegrationsPanel: React.FC = () => {
     lastError: onedriveLastError,
     syncBooks: settings.onedrive?.syncBooks ?? false,
     booksBackedUpElsewhere: booksBackedUpBy('onedrive'),
+    // Web OneDrive loses its sessionStorage token with the tab.
+    needsReauth: !canBackendRun('onedrive'),
   });
   const icloudStatus = getThirdPartyRowStatus(_, {
     enabled: !!settings.icloud?.enabled,
@@ -599,6 +707,18 @@ const IntegrationsPanel: React.FC = () => {
     lastError: icloudLastError,
     syncBooks: settings.icloud?.syncBooks ?? false,
     booksBackedUpElsewhere: booksBackedUpBy('icloud'),
+  });
+  const dropboxConfigured = !!settings.dropbox?.accountLabel;
+  const dropboxStatus = getThirdPartyRowStatus(_, {
+    enabled: !!settings.dropbox?.enabled,
+    configured: dropboxConfigured,
+    syncing: isDropboxSyncing,
+    paused: cloudGate.paused,
+    lastError: dropboxLastError,
+    syncBooks: settings.dropbox?.syncBooks ?? false,
+    booksBackedUpElsewhere: booksBackedUpBy('dropbox'),
+    // Web Dropbox loses its sessionStorage token with the tab.
+    needsReauth: !canBackendRun('dropbox'),
   });
   const readestStatus = getReadestCloudRowStatus(_, {
     signedIn: !!user,
@@ -630,7 +750,23 @@ const IntegrationsPanel: React.FC = () => {
   return (
     <div className='my-4 w-full space-y-6'>
       <div className='w-full px-4'>
-        <h2 className='mb-1.5 text-lg font-semibold tracking-tight'>{_('Integrations')}</h2>
+        <div className='mb-1.5 flex items-center justify-between gap-2'>
+          <h2 className='text-lg font-semibold tracking-tight'>{_('Integrations')}</h2>
+          <button
+            type='button'
+            title={flowLabel}
+            aria-label={flowLabel}
+            onClick={() => setSubPage('data-flow')}
+            className='btn btn-ghost touch-target h-8 min-h-8 shrink-0 gap-1 rounded-full px-1.5 font-normal'
+          >
+            {flowProblems > 0 ? (
+              <RiAlertLine aria-hidden='true' className='h-4 w-4' />
+            ) : (
+              <RiInformationLine aria-hidden='true' className='h-4 w-4' />
+            )}
+            {flowProblems > 0 && <span className='text-sm tabular-nums'>{flowProblems}</span>}
+          </button>
+        </div>
         <p className='text-base-content/70 text-sm leading-relaxed'>
           {_('Connect Readest to external services for sync, highlights, and catalogs.')}
         </p>
@@ -673,6 +809,12 @@ const IntegrationsPanel: React.FC = () => {
               onClick={() => setSubPage('bookorbit')}
             />
             <IntegrationRow
+              icon={RiBookShelfLine}
+              title={_('Grimmory')}
+              status={grimmoryStatus}
+              onClick={() => setSubPage('grimmory')}
+            />
+            <IntegrationRow
               icon={RiBookReadLine}
               title={_('Readwise')}
               status={readwiseStatus}
@@ -694,11 +836,34 @@ const IntegrationsPanel: React.FC = () => {
               />
             )}
             <IntegrationRow
+              icon={RiBookMarkedLine}
+              title={_('NeoDB')}
+              status={neodbStatus}
+              onClick={() => setSubPage('neodb')}
+            />
+            {canSignInToAniList() && (
+              <IntegrationRow
+                icon={RiBookletLine}
+                title={_('AniList')}
+                status={anilistStatus}
+                onClick={() => setSubPage('anilist')}
+              />
+            )}
+            <IntegrationRow
               icon={RiFileList3Line}
               title={_('Notion')}
               status={notionStatus}
               onClick={() => setSubPage('notion')}
             />
+            {/* Writes into a local vault folder: desktop and Android only for now. */}
+            {(appService?.isDesktopApp || appService?.isAndroidApp) && (
+              <IntegrationRow
+                icon={RiMarkdownLine}
+                title={_('Obsidian')}
+                status={obsidianStatus}
+                onClick={() => setSubPage('obsidian')}
+              />
+            )}
           </div>
         </div>
       </div>
@@ -741,9 +906,7 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.googleDrive?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('gdrive', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('gdrive') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('gdrive')}
                 toggleLabel={_('Sync with Google Drive')}
               />
             )}
@@ -759,7 +922,7 @@ const IntegrationsPanel: React.FC = () => {
                 isEnabled: !!settings.webdav?.enabled,
               })}
               onToggle={(next) => toggleCloudProvider('webdav', next)}
-              onOpen={() => (isCloudSyncPremium ? setSubPage('webdav') : navigateToProfile(router))}
+              onOpen={() => openPremiumProvider('webdav')}
               toggleLabel={_('Sync with WebDAV')}
             />
             <CloudProviderRow
@@ -774,7 +937,7 @@ const IntegrationsPanel: React.FC = () => {
                 isEnabled: !!settings.s3?.enabled,
               })}
               onToggle={(next) => toggleCloudProvider('s3', next)}
-              onOpen={() => (isCloudSyncPremium ? setSubPage('s3') : navigateToProfile(router))}
+              onOpen={() => openPremiumProvider('s3')}
               toggleLabel={_('Sync with S3')}
             />
             {(appService?.isDesktopApp ||
@@ -794,12 +957,25 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.onedrive?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('onedrive', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('onedrive') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('onedrive')}
                 toggleLabel={_('Sync with OneDrive')}
               />
             )}
+            <CloudProviderRow
+              icon={RiDropboxLine}
+              title={_('Dropbox')}
+              status={dropboxStatus}
+              badge={premiumBadge}
+              checked={!!settings.dropbox?.enabled}
+              canToggle={canToggleCloudProvider({
+                isPremium: isCloudSyncPremium,
+                isConfigured: dropboxConfigured,
+                isEnabled: !!settings.dropbox?.enabled,
+              })}
+              onToggle={(next) => toggleCloudProvider('dropbox', next)}
+              onOpen={() => openPremiumProvider('dropbox')}
+              toggleLabel={_('Sync with Dropbox')}
+            />
             {(appService?.isIOSApp || appService?.isMacOSApp) && (
               <CloudProviderRow
                 icon={RiAppleLine}
@@ -813,9 +989,7 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.icloud?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('icloud', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('icloud') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('icloud')}
                 toggleLabel={_('Sync with iCloud')}
               />
             )}
@@ -865,6 +1039,10 @@ const IntegrationsPanel: React.FC = () => {
         </div>
       </div>
 
+      <BoxedList title={_('AI')} data-setting-id='settings.integrations.aiServices'>
+        <AIServicesRow icon={PiSparkle} onOpen={() => setSubPage('ai-services')} />
+      </BoxedList>
+
       {appService?.isDesktopApp && (
         <div className='w-full' data-setting-id='settings.integrations.discord'>
           <SectionTitle className='mb-2'>{_('Discord')}</SectionTitle>
@@ -898,7 +1076,7 @@ const IntegrationRow: React.FC<IntegrationRowProps> = ({ icon: Icon, title, stat
       type='button'
       onClick={onClick}
       className={clsx(
-        'group flex w-full items-center gap-3 px-4 py-3 text-left',
+        'group flex w-full items-center gap-3 px-4 py-3 text-start',
         'transition-colors duration-150',
         'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset',
       )}
@@ -917,7 +1095,7 @@ const IntegrationRow: React.FC<IntegrationRowProps> = ({ icon: Icon, title, stat
         <SettingLabel>{title}</SettingLabel>
         <span className='text-base-content/65 truncate text-[0.85em]'>{status}</span>
       </div>
-      <MdChevronRight className='text-base-content/50 h-5 w-5 shrink-0' />
+      <MdChevronRight className='text-base-content/50 h-5 w-5 shrink-0 rtl:-scale-x-100' />
     </button>
   );
 };
@@ -962,7 +1140,7 @@ const CloudProviderRow: React.FC<CloudProviderRowProps> = ({
         type='button'
         onClick={onOpen}
         className={clsx(
-          'flex min-w-0 flex-1 items-center gap-3 text-left',
+          'flex min-w-0 flex-1 items-center gap-3 text-start',
           'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset',
         )}
       >
@@ -1000,7 +1178,7 @@ const CloudProviderRow: React.FC<CloudProviderRowProps> = ({
           'focus-visible:ring-base-content/15 focus-visible:outline-hidden focus-visible:ring-2',
         )}
       >
-        <MdChevronRight className='h-5 w-5' />
+        <MdChevronRight className='h-5 w-5 rtl:-scale-x-100' />
       </button>
     </div>
   );
@@ -1027,7 +1205,7 @@ const IntegrationToggleRow: React.FC<IntegrationToggleRowProps> = ({
   onChange,
 }) => {
   return (
-    <label className='flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left'>
+    <label className='flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-start'>
       <span
         className={clsx(
           'flex h-9 w-9 shrink-0 items-center justify-center rounded-full',

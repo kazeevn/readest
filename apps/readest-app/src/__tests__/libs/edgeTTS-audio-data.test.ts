@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const fetchWithAuthMock = vi.fn();
@@ -77,6 +78,26 @@ describe('createAudioData', () => {
     expect(first.data.byteLength).toBe(4);
     expect(second.data.byteLength).toBe(4);
     expect(second.boundaries).toHaveLength(1);
+  });
+
+  test('sends Romanian spelled out and reports the words as printed', async () => {
+    fetchWithAuthMock.mockImplementation(
+      async () =>
+        new Response(new ArrayBuffer(4), {
+          headers: {
+            [WORD_BOUNDARIES_HEADER]: serializeWordBoundaries([
+              { offset: 0, duration: 10, text: 'domnul' },
+              { offset: 10, duration: 10, text: 'Pop' },
+            ]),
+          },
+        }),
+    );
+    const { boundaries } = await new EdgeSpeechTTS('https').createAudioData({
+      ...makePayload('dl. Pop'),
+      lang: 'ro',
+    });
+    expect(JSON.stringify(fetchWithAuthMock.mock.calls[0])).toContain('domnul Pop');
+    expect(boundaries.map((b) => b.text)).toEqual(['dl.', 'Pop']);
   });
 
   test('deduplicates concurrent in-flight fetches for the same payload', async () => {

@@ -1,9 +1,13 @@
-import { describe, it, expect, vi } from 'vitest';
+// @vitest-environment happy-dom
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { render } from '@testing-library/react';
 import HintInfo from '@/app/reader/components/HintInfo';
 import SectionInfo from '@/app/reader/components/SectionInfo';
 
 let currentMarginTopPx = 44;
+let uiDir = 'ltr';
+
+vi.mock('@/utils/rtl', () => ({ getDirFromUILanguage: () => uiDir }));
 
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ appService: { isAndroidApp: false, isMobile: true } }),
@@ -50,7 +54,7 @@ const renderBands = (marginTopPx: number) => {
   const contentInsets = { ...baseProps.contentInsets, top: baseProps.gridInsets.top + marginTopPx };
   const props = { ...baseProps, contentInsets };
   const hint = render(<HintInfo {...props} />).container.querySelector('.hintinfo') as HTMLElement;
-  const section = render(<SectionInfo {...props} section='Chapter 4' />).container.querySelector(
+  const section = render(<SectionInfo {...props} />).container.querySelector(
     '.sectioninfo',
   ) as HTMLElement;
   return { hint, section };
@@ -85,5 +89,62 @@ describe('HintInfo shares the header title band', () => {
     expect(hint.style.height).toBe(section.style.height);
     expect(hint.style.top).toBe('9px');
     expect(hint.style.height).toBe('16px');
+  });
+});
+
+describe('HintInfo at rounded screen corners (#9580)', () => {
+  const CLEAR = 'inset-inline-end: max(calc(0% + 0px), 50.4px)';
+  const REGULAR = 'inset-inline-end: calc(0% + 0px)';
+  const end = (marginTopPx: number, cornerRadii = { left: 62, right: 62 }) =>
+    render(
+      <HintInfo
+        {...baseProps}
+        horizontalGap={0}
+        gridInsets={{ top: 62, right: 0, bottom: 0, left: 0 }}
+        contentInsets={{ top: 62 + marginTopPx, right: 0, bottom: 0, left: 0 }}
+        cornerRadii={cornerRadii}
+      />,
+    )
+      .container.querySelector('.hintinfo')!
+      .getAttribute('style');
+
+  afterEach(() => {
+    uiDir = 'ltr';
+  });
+
+  it('keeps clear of the corner arc once lifted into the notch', () => {
+    expect(end(-62)).toContain(CLEAR);
+    expect(end(44)).toContain(REGULAR);
+  });
+
+  it('follows the corner on its own side only, next to another book', () => {
+    expect(end(-62, { left: 62, right: 0 })).toContain(REGULAR);
+    expect(end(-62, { left: 0, right: 62 })).toContain(CLEAR);
+    uiDir = 'rtl';
+    expect(end(-62, { left: 62, right: 0 })).toContain(CLEAR);
+    expect(end(-62, { left: 0, right: 62 })).toContain(REGULAR);
+  });
+});
+
+describe('HintInfo vertical band at large side margins (#7912)', () => {
+  // In vertical mode the hint shares the title's band next to the text.
+  it('sits against the text with the title in a 144px right margin', () => {
+    const props = {
+      ...baseProps,
+      isVertical: true,
+      gridInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+      contentInsets: { top: 16, right: 144, bottom: 16, left: 144 },
+    };
+    const hint = render(<HintInfo {...props} />).container.querySelector(
+      '.hintinfo',
+    ) as HTMLElement;
+    const section = render(<SectionInfo {...props} />).container.querySelector(
+      '.sectioninfo',
+    ) as HTMLElement;
+
+    expect(hint.style.right).toBe('calc(112px)');
+    expect(hint.style.width).toBe('32px');
+    expect(hint.style.right).toBe(section.style.right);
+    expect(hint.style.width).toBe(section.style.width);
   });
 });

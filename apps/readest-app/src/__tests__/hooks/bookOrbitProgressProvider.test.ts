@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { bookOrbitProgressProvider } from '@/app/reader/hooks/bookOrbitProgressProvider';
 import { DEFAULT_SYSTEM_SETTINGS } from '@/services/constants';
@@ -57,5 +58,13 @@ describe('bookOrbitProgressProvider.selectConfig', () => {
     expect(bookOrbitProgressProvider.selectConfig(makeSettings({ username: '' }))).toBeNull();
     expect(bookOrbitProgressProvider.selectConfig(makeSettings({ userkey: '' }))).toBeNull();
     expect(bookOrbitProgressProvider.selectConfig(makeSettings({ serverUrl: '' }))).toBeNull();
+  });
+
+  it('passes on the custom headers and the self-signed certificate choice', () => {
+    const config = bookOrbitProgressProvider.selectConfig(
+      makeSettings({ customHeaders: { 'X-Auth': 'secret' }, allowSelfSignedCert: false }),
+    );
+    expect(config?.customHeaders).toEqual({ 'X-Auth': 'secret' });
+    expect(config?.allowSelfSignedCert).toBe(false);
   });
 });

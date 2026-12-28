@@ -1,6 +1,8 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import {
+  boundsOf,
   classifyShape,
   densify,
   effectiveShape,
@@ -137,6 +139,17 @@ describe('flow marks', () => {
     expect(fromFlow(toFlow(underline, lines), lines)).toEqual([underline]);
   });
 
+  // A hyphenated word spans two lines, however short the mark on it is.
+  it('keeps a wobbly mark on the line it is nearest to', () => {
+    const lines = [line(100, 500, 200), line(100, 524, 200)];
+    const wobbly: [number, number][] = [
+      [120, 519],
+      [140, 524],
+      [160, 519],
+    ];
+    expect(fromFlow(toFlow(wobbly, lines), lines)).toHaveLength(1);
+  });
+
   it('follows the words onto two lines when they re-wrap, one piece per line', () => {
     const stored = toFlow(densify(underline, 10), [line(100, 500, 200)]);
     // A larger font: the same words now fill the end of one line and the
@@ -160,9 +173,40 @@ describe('span marks', () => {
     ];
     const stored = toSpan(bar, line(100, 500, 300, 100), 20, 'spanL');
     // Larger line height: the same lines now run 500..650, text starts at 120.
-    expect(fromSpan(stored, line(120, 500, 300, 150), 30, 'spanL')).toEqual([
-      [90, 500],
-      [90, 650],
+    expect(fromSpan(stored, [{ edge: 120, top: 500, height: 150 }], 30)).toEqual([
+      [
+        [90, 500],
+        [90, 650],
+      ],
+    ]);
+  });
+
+  it('is cut where the lines go on in the next column, open there and closed at its end', () => {
+    // A bracket from 0 to 1 beside 100 px of lines here, and 50 px of them there.
+    const bracket: InkPoint[] = [
+      [1, 0, 0.2],
+      [0, 0, 0.2],
+      [0, 1, 0.8],
+      [1, 1, 0.8],
+    ];
+    const columns = [
+      { edge: 200, top: 500, height: 100 },
+      { edge: 600, top: 40, height: 50 },
+    ];
+    const pieces = fromSpan(bracket, columns, 10);
+    expect(pieces).toHaveLength(2);
+    const [here, there] = pieces.map((piece) =>
+      piece.map((point) => point.map((n) => Math.round(n * 100) / 100)),
+    );
+    expect(here).toEqual([
+      [210, 500, 0.2],
+      [200, 500, 0.2],
+      [200, 600, 0.6],
+    ]);
+    expect(there).toEqual([
+      [600, 40, 0.6],
+      [600, 90, 0.8],
+      [610, 90, 0.8],
     ]);
   });
 });
@@ -226,5 +270,13 @@ describe('densify', () => {
         10,
       )[1],
     ).toEqual([10, 0, 0.4]);
+  });
+});
+
+describe('boundsOf', () => {
+  // A page full of notes has more points than a function takes arguments.
+  it('measures any number of points', () => {
+    const points = Array.from({ length: 300_000 }, (_, i): [number, number] => [i % 700, i % 900]);
+    expect(boundsOf(points)).toEqual({ left: 0, top: 0, width: 699, height: 899 });
   });
 });

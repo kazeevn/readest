@@ -56,7 +56,7 @@ use zip::ZipArchive;
 // Cover constants + helpers + RawCoverImage type are shared with `mobi_parser`
 // via `parser_common`, so a single tweak (e.g. raising the thumbnail target)
 // applies to every native importer.
-use crate::parser_common::{compute_partial_md5, maybe_resize_cover, RawCoverImage};
+use crate::parser_common::{compute_partial_md5, maybe_resize_cover, open_zip, RawCoverImage};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,7 +108,7 @@ fn parse_epub_metadata_sync(file_path: &str) -> Result<ParsedEpubMetadata, Strin
     let partial_md5 = compute_partial_md5(path).map_err(|e| format!("partial_md5 failed: {e}"))?;
 
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("zip open failed: {e}"))?;
+    let mut zip = open_zip(&file).map_err(|e| format!("zip open failed: {e}"))?;
 
     let opf_path = read_rootfile_path(&mut zip).map_err(|e| format!("container.xml: {e}"))?;
 
@@ -173,7 +173,7 @@ fn extract_epub_cover_full_sync(file_path: &str) -> Result<RawCoverImage, String
         return Err(format!("file not found: {file_path}"));
     }
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("zip open failed: {e}"))?;
+    let mut zip = open_zip(&file).map_err(|e| format!("zip open failed: {e}"))?;
     let opf_path = read_rootfile_path(&mut zip).map_err(|e| format!("container.xml: {e}"))?;
     let opf_bytes =
         read_zip_entry(&mut zip, &opf_path).map_err(|e| format!("read opf {opf_path}: {e}"))?;
@@ -274,7 +274,7 @@ fn parse_epub_full_sync(file_path: &str) -> Result<ParsedEpubFull, String> {
     let partial_md5 = compute_partial_md5(path).map_err(|e| format!("partial_md5 failed: {e}"))?;
 
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("zip open failed: {e}"))?;
+    let mut zip = open_zip(&file).map_err(|e| format!("zip open failed: {e}"))?;
 
     let opf_path = read_rootfile_path(&mut zip).map_err(|e| format!("container.xml: {e}"))?;
 
@@ -333,7 +333,9 @@ fn zip_entry_sizes<R: Read + Seek>(zip: &mut ZipArchive<R>) -> HashMap<String, u
         if entry.is_dir() {
             continue;
         }
-        sizes.insert(entry.name().to_string(), entry.size());
+        if let Ok(name) = entry.name() {
+            sizes.insert(name.into_owned(), entry.size());
+        }
     }
     sizes
 }
@@ -518,10 +520,25 @@ fn read_by_name<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<V
     let mut entry = zip
         .by_name(name)
         .map_err(|e| format!("entry {name}: {e}"))?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry
+    read_capped(&mut entry, MAX_ZIP_ENTRY_BYTES).map_err(|e| format!("read {name}: {e}"))
+}
+
+/// Upper bound on any single entry read into memory (container.xml, OPF,
+/// NCX/nav, cover image). Far above real books, low enough that a forged
+/// or bomb entry fails the import instead of exhausting memory.
+const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Read at most `limit` bytes, erroring past it. The buffer grows with the
+/// bytes actually read; the size the zip header declares is never trusted.
+fn read_capped(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(limit + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read {name}: {e}"))?;
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > limit {
+        return Err(format!("entry exceeds {limit} bytes"));
+    }
     Ok(buf)
 }
 
@@ -780,9 +797,9 @@ fn is_undeclared_cover_name(name: &str) -> bool {
 /// Entries are walked in central-directory order, so the first match wins.
 fn find_undeclared_cover_entry<R: Read + Seek>(zip: &ZipArchive<R>) -> Option<String> {
     (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i))
+        .filter_map(|i| zip.name_for_index(i)?.ok())
         .find(|name| is_undeclared_cover_name(name))
-        .map(str::to_string)
+        .map(Cow::into_owned)
 }
 
 fn resolve_relative(opf_path: &str, href: &str) -> String {
@@ -894,7 +911,7 @@ mod tests {
     // code now consumes the cover-resize / partial-md5 helpers through
     // `parser_common`; the tests still need `image::*`, `Cursor`, `Md5`
     // and friends to synthesise fixtures and cross-check the hash.
-    use crate::parser_common::COVER_MAX_LONG_EDGE;
+    use crate::parser_common::{CountedFile, COVER_MAX_LONG_EDGE};
     use image::GenericImageView;
     use md5::{Digest, Md5};
     use std::io::Cursor;
@@ -1468,6 +1485,31 @@ mod tests {
     }
 
     #[test]
+    fn opens_an_epub_without_reading_the_whole_file() {
+        // By this file's place, not the crate's: Readest Lite builds it too.
+        let data =
+            include_bytes!("../../src/__tests__/fixtures/data/sample-table-layout.epub").to_vec();
+        let file = CountedFile {
+            data: Cursor::new(&data),
+            read: Default::default(),
+        };
+        let mut zip = open_zip(file.clone()).unwrap();
+        let read = file.read.get();
+        assert!(
+            read < data.len() / 100,
+            "opening read {read} of {} bytes",
+            data.len()
+        );
+        let opf_path = read_rootfile_path(&mut zip).unwrap();
+        let opf = read_zip_entry(&mut zip, &opf_path).unwrap();
+
+        let prefixed = [b"prefix".as_slice(), &data].concat();
+        let mut prefixed = open_zip(Cursor::new(prefixed.as_slice())).unwrap();
+        assert_eq!(read_zip_entry(&mut prefixed, &opf_path).unwrap(), opf);
+        assert_eq!(zip_entry_sizes(&mut prefixed), zip_entry_sizes(&mut zip));
+    }
+
+    #[test]
     fn read_zip_entry_falls_back_to_percent_decoded_name() {
         use std::io::Write;
         // Build an in-memory zip whose entry name is the *decoded* form
@@ -1501,6 +1543,19 @@ mod tests {
         }
         let mut zip = ZipArchive::new(Cursor::new(buf)).unwrap();
         assert!(read_zip_entry(&mut zip, "missing.txt").is_err());
+    }
+
+    #[test]
+    fn read_capped_allocates_for_the_bytes_read() {
+        let bytes = read_capped(&b"hello"[..], 1 << 20).expect("small entry reads");
+        assert_eq!(bytes, b"hello");
+        assert!(bytes.capacity() < 1 << 20);
+    }
+
+    #[test]
+    fn read_capped_rejects_entries_over_the_limit() {
+        assert!(read_capped(&[0u8; 17][..], 16).is_err());
+        assert_eq!(read_capped(&[0u8; 16][..], 16).unwrap().len(), 16);
     }
 
     #[test]

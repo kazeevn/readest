@@ -1,5 +1,5 @@
 import { stubTranslation as _ } from '@/utils/misc';
-import { filterPlatformKeys, normalizeShortcut } from '@/utils/shortcutKeys';
+import { filterPlatformKeys, MEDIA_HIGHLIGHT_KEY, normalizeShortcut } from '@/utils/shortcutKeys';
 
 export type ShortcutEntry = {
   keys: string[];
@@ -79,8 +79,13 @@ const DEFAULT_SHORTCUTS = {
     section: 'Text to Speech',
   },
   onTTSHighlightSentence: {
-    keys: ['shift+m'],
+    keys: ['shift+m', MEDIA_HIGHLIGHT_KEY],
     description: _('Highlight Current Sentence'),
+    section: 'Text to Speech',
+  },
+  onTTSHighlightParagraph: {
+    keys: [],
+    description: _('Highlight Current Paragraph'),
     section: 'Text to Speech',
   },
   onToggleParagraphMode: {
@@ -96,6 +101,21 @@ const DEFAULT_SHORTCUTS = {
   onStartRSVP: {
     keys: ['shift+v'],
     description: _('Speed Reading Mode'),
+    section: 'General',
+  },
+  onToggleEmbeddedTranslation: {
+    keys: ['shift+t'],
+    description: _('Show / Hide Embedded Translation'),
+    section: 'General',
+  },
+  onIncreaseTranslationOpacity: {
+    keys: ['opt+shift+ArrowUp', 'alt+shift+ArrowUp'],
+    description: _('Increase Translation Opacity'),
+    section: 'General',
+  },
+  onDecreaseTranslationOpacity: {
+    keys: ['opt+shift+ArrowDown', 'alt+shift+ArrowDown'],
+    description: _('Decrease Translation Opacity'),
     section: 'General',
   },
   onToggleToolbar: {
@@ -124,7 +144,7 @@ const DEFAULT_SHORTCUTS = {
     section: 'Selection',
   },
   onCopySelection: {
-    keys: ['ctrl+c', 'cmd+c'],
+    keys: ['ctrl+c', 'cmd+c', 'y'],
     description: _('Copy Selection'),
     section: 'Selection',
   },
@@ -163,6 +183,45 @@ const DEFAULT_SHORTCUTS = {
       'opt+shift+ArrowRight',
     ],
     description: _('Adjust Text Selection'),
+    section: 'Selection',
+  },
+  // Vim-style find (#7281): `/` searches and selects the match. While that
+  // search is live, n/N step through matches and the motion keys extend the
+  // selection; otherwise these keys keep their page and notebook meanings.
+  // Escape (onEscape) ends it.
+  onVimFind: {
+    keys: ['/'],
+    description: _('Find on Page'),
+    section: 'Selection',
+  },
+  onVimNextMatch: {
+    keys: ['n'],
+    description: _('Next Match'),
+    section: 'Selection',
+  },
+  onVimPrevMatch: {
+    keys: ['shift+n'],
+    description: _('Previous Match'),
+    section: 'Selection',
+  },
+  onVimExtendSelection: {
+    keys: [
+      'h',
+      'l',
+      'w',
+      'b',
+      'e',
+      'j',
+      'k',
+      '0',
+      'shift+$',
+      'shift+(',
+      'shift+)',
+      'shift+{',
+      'shift+}',
+      'o',
+    ],
+    description: _('Extend Selection'),
     section: 'Selection',
   },
   onOpenFontLayoutSettings: {
@@ -234,6 +293,18 @@ const DEFAULT_SHORTCUTS = {
   onGoPrev: {
     keys: ['shift+k', 'shift+ArrowLeft', 'shift+ArrowUp', 'PageUp'],
     description: _('Previous Page'),
+    section: 'Navigation',
+  },
+  onGoNextOnePage: {
+    // Two-page view of fixed-layout books: the right page moves to the left.
+    // Elsewhere it is Next Page, which has the key too for when it is removed here.
+    keys: ['shift+ArrowRight'],
+    description: _('Advance One Page'),
+    section: 'Navigation',
+  },
+  onGoPrevOnePage: {
+    keys: ['shift+ArrowLeft'],
+    description: _('Go Back One Page'),
     section: 'Navigation',
   },
   onGoLeftSection: {
@@ -314,7 +385,10 @@ const DEFAULT_SHORTCUTS = {
   },
   onEscape: {
     keys: ['Escape'],
-    description: _('Close'),
+    // Esc steps back one level inside nested pages (Settings sub-pages) and
+    // closes the current surface only when there is nothing left to back out
+    // of, so the label names both behaviors.
+    description: _('Back / Close'),
     section: 'General',
   },
 };
@@ -403,10 +477,25 @@ export const loadShortcuts = (): ShortcutConfig => {
   const result = getDefaultShortcuts();
   if (typeof localStorage === 'undefined') return result;
   const customShortcuts = parseStoredShortcuts(localStorage.getItem('customShortcuts'));
+  // Keys the user gave to an action that doesn't have them by default
+  const reassigned = new Set<string>();
   for (const [key, value] of Object.entries(customShortcuts)) {
     if (isShortcutAction(key)) {
+      const defaultKeys = new Set(result[key].keys.map(normalizeShortcut));
+      for (const binding of value.map(normalizeShortcut)) {
+        if (!defaultKeys.has(binding)) reassigned.add(binding);
+      }
       // Custom overrides only replace keys, preserving description and section
       result[key] = { ...result[key], keys: [...value] };
+    }
+  }
+  // They stay the user's: an action added since they were saved has them by
+  // default, and would take them back (#9705).
+  if (reassigned.size) {
+    for (const action of Object.keys(result) as ShortcutAction[]) {
+      if (action in customShortcuts) continue;
+      const keys = result[action].keys.filter((key) => !reassigned.has(normalizeShortcut(key)));
+      result[action] = { ...result[action], keys };
     }
   }
   return result;

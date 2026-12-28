@@ -1,4 +1,5 @@
 import { INLINE_FORMATTING_TAGS, isInlineFormattingTag } from '@/utils/inlineTags';
+import { isFootnoteMarkerText } from '@/app/reader/utils/footnoteHeuristics';
 
 /**
  * Carrying a paragraph's inline formatting through translation (#1582).
@@ -49,9 +50,11 @@ const attrKey = (tag: string, name: string, value: string) =>
 const cleanClone = (el: HTMLElement): HTMLElement => {
   const clone = el.cloneNode(true) as HTMLElement;
   clone.querySelectorAll(INJECTED_SELECTOR).forEach((node) => node.remove());
-  // A gloss wraps real book text: keep the base text, drop the injected reading.
+  // Ruby readings (furigana) are a pronunciation aid, not text to translate:
+  // send only the base text, for the book's own ruby and WordLens glosses alike.
+  clone.querySelectorAll('rt, rp').forEach((node) => node.remove());
+  // A gloss wraps real book text: keep the base text.
   clone.querySelectorAll(GLOSS_SELECTOR).forEach((gloss) => {
-    gloss.querySelectorAll('rt, rp').forEach((node) => node.remove());
     gloss.replaceWith(...Array.from(gloss.childNodes));
   });
   return clone;
@@ -59,7 +62,6 @@ const cleanClone = (el: HTMLElement): HTMLElement => {
 
 export const extractSourcePayload = (el: HTMLElement): SourcePayload => {
   const clone = cleanClone(el);
-  const text = clone.textContent ?? '';
 
   const allowedAttrs = new Set<string>();
   let hasMarkup = false;
@@ -73,8 +75,18 @@ export const extractSourcePayload = (el: HTMLElement): SourcePayload => {
       }
     }
   }
+  const html = hasMarkup ? clone.innerHTML : '';
 
-  return { html: hasMarkup ? clone.innerHTML : '', text, hasMarkup, allowedAttrs };
+  // The markup keeps a note marker as a link the translator places; plain text
+  // would bring its number back glued onto the sentence ("…90).5", #8462).
+  clone.querySelectorAll('a').forEach((link) => {
+    const types = `${link.getAttribute('epub:type') ?? ''} ${link.getAttribute('role') ?? ''}`;
+    if (/(?:^|\s)(?:doc-)?noteref(?:\s|$)/.test(types) && isFootnoteMarkerText(link.textContent)) {
+      link.remove();
+    }
+  });
+
+  return { html, text: clone.textContent ?? '', hasMarkup, allowedAttrs };
 };
 
 /**
@@ -124,6 +136,19 @@ export const sanitizeTranslatedMarkup = (
   convert(parsed.body, fragment);
 
   return (fragment.textContent ?? '').trim() ? fragment : null;
+};
+
+/**
+ * Decodes the entities in a plain-text translation once, keeping anything
+ * tag-like literal. Translators can answer in HTML: Readest's DeepL service
+ * returns `c&#39;est` for `c'est` (#6316, #8721). Decoded in the app's own HTML
+ * document: in an XHTML book section innerHTML is parsed as XML, which throws on
+ * a bare `&` or on `&nbsp;`.
+ */
+export const decodeTranslatedText = (text: string): string => {
+  const decoder = document.createElement('textarea');
+  decoder.innerHTML = text.replaceAll('<', '&lt;');
+  return decoder.value;
 };
 
 /** Tags the sanitizer will keep — exported for tests and documentation. */

@@ -1,6 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Book } from '@/types/book';
-import { getMetadataHash } from '@/utils/book';
+import type { BookMetadata } from '@/libs/document';
+import {
+  formatAuthors,
+  formatTitle,
+  getBookWithUpdatedMetadata,
+  getMetadataHash,
+} from '@/utils/book';
+import { transformBookFromDB, transformBookToDB } from '@/utils/transform';
 
 const mockOpen = vi.hoisted(() => vi.fn());
 const mockPartialMD5 = vi.hoisted(() => vi.fn());
@@ -32,7 +39,11 @@ vi.mock('@/libs/storage', () => ({
 }));
 
 import { BaseAppService } from '@/services/appService';
+import { WebAppService } from '@/services/webAppService';
 import { buildBookLookupIndex, refreshBookMetadata } from '@/services/bookService';
+import { packInkNotes } from '@/services/handwriting/inkFile';
+import { applyOPDSMetadata } from '@/services/opds/metadata';
+import { markMetadataEdits } from '@/utils/metadataEdits';
 
 // Concrete test subclass of BaseAppService with mocked fs
 class TestAppService extends BaseAppService {
@@ -227,6 +238,118 @@ describe('importBook metaHash deduplication', () => {
     expect(tombstones[0]!.deletedAt).toBeTruthy();
     expect(tombstones[0]!.updatedAt).toBeGreaterThanOrEqual(tombstones[0]!.deletedAt!);
     expect(books.filter((b) => !b.deletedAt)).toHaveLength(1);
+  });
+
+  // A finished badge asserts about the retired file's content, and the
+  // reader's automatic status never demotes (only unread→reading and
+  // ≥100%→finished), so a finished book re-keyed to an updated build would
+  // stay badged Finished forever. Park it unread the same way the manual
+  // "Mark as Unread" does: a field-only flip — position, notes and progress
+  // stay, so opening the new build resumes where the old one left off.
+  it('parks a finished book as unread when an updated build re-keys it', async () => {
+    const existingBook = makeBook({
+      hash: 'old-hash-123',
+      metaHash: getMetadataHash(TEST_METADATA),
+      readingStatus: 'finished',
+      readingStatusUpdatedAt: Date.now() - 60000,
+      progress: [10, 10],
+    });
+    const books: Book[] = [existingBook];
+
+    mockPartialMD5.mockResolvedValue('new-hash-456');
+    setupMockBookDoc();
+    const stampBefore = Date.now();
+
+    await service.importBook(
+      new File(['new content'], 'test.epub', { type: 'application/epub+zip' }),
+      books,
+    );
+
+    expect(existingBook.hash).toBe('new-hash-456');
+    expect(existingBook.readingStatus).toBe('unread');
+    // Fresh field-LWW stamp, or a peer holding the retired status wins it back.
+    expect(existingBook.readingStatusUpdatedAt).toBeGreaterThanOrEqual(stampBefore);
+    expect(existingBook.progress).toEqual([10, 10]);
+    // The tombstone keeps the pre-import status for the retired hash.
+    const tombstone = books.find((b) => b.hash === 'old-hash-123');
+    expect(tombstone?.readingStatus).toBe('finished');
+  });
+
+  // A peer may have stamped the finished status with a clock ahead of this
+  // device. The flip must land strictly ahead of the retired stamp, or the
+  // field-level sync merges (the file-sync side compares with a strict >)
+  // restore finished on the next pull.
+  it('keeps the unread stamp ahead of a future-dated finished status', async () => {
+    const futureStamp = Date.now() + 3_600_000;
+    const existingBook = makeBook({
+      hash: 'old-hash-123',
+      metaHash: getMetadataHash(TEST_METADATA),
+      readingStatus: 'finished',
+      readingStatusUpdatedAt: futureStamp,
+    });
+    const books: Book[] = [existingBook];
+
+    mockPartialMD5.mockResolvedValue('new-hash-456');
+    setupMockBookDoc();
+
+    await service.importBook(
+      new File(['new content'], 'test.epub', { type: 'application/epub+zip' }),
+      books,
+    );
+
+    expect(existingBook.readingStatus).toBe('unread');
+    expect(existingBook.readingStatusUpdatedAt!).toBeGreaterThan(futureStamp);
+  });
+
+  it('keeps the finished status when the same bytes are re-imported', async () => {
+    const existingBook = makeBook({
+      hash: 'old-hash-123',
+      metaHash: getMetadataHash(TEST_METADATA),
+      readingStatus: 'finished',
+      readingStatusUpdatedAt: Date.now() - 60000,
+    });
+    const books: Book[] = [existingBook];
+
+    mockPartialMD5.mockResolvedValue('old-hash-123');
+    setupMockBookDoc();
+
+    await service.importBook(
+      new File(['same content'], 'test.epub', { type: 'application/epub+zip' }),
+      books,
+    );
+
+    expect(existingBook.readingStatus).toBe('finished');
+  });
+
+  it('leaves reading and abandoned statuses alone across a re-key', async () => {
+    const metaHash = getMetadataHash(TEST_METADATA);
+    const readingBook = makeBook({
+      hash: 'hash-reading',
+      metaHash,
+      readingStatus: 'reading',
+      progress: [50, 200],
+    });
+    const abandonedBook = makeBook({
+      hash: 'hash-abandoned',
+      metaHash,
+      readingStatus: 'abandoned',
+    });
+    const books: Book[] = [readingBook, abandonedBook];
+
+    mockPartialMD5.mockResolvedValue('new-hash-456');
+    setupMockBookDoc();
+
+    await service.importBook(
+      new File(['new content'], 'test.epub', { type: 'application/epub+zip' }),
+      books,
+    );
+
+    expect(readingBook.hash).toBe('new-hash-456');
+    expect(readingBook.readingStatus).toBe('reading');
+    expect(readingBook.progress).toEqual([50, 200]);
+    // The duplicate is retired but its parked status is not rewritten.
+    expect(abandonedBook.deletedAt).toBeTruthy();
+    expect(abandonedBook.readingStatus).toBe('abandoned');
   });
 
   it('strands no tombstone when the import fails before the rollback point', async () => {
@@ -458,6 +581,99 @@ describe('importBook metaHash deduplication', () => {
     expect(writtenConfig.readProgress).toBe(0.5);
     // Should have removed old directory
     expect(fs.removeDir).toHaveBeenCalledWith('old-hash-123', 'Books', true);
+  });
+
+  it('takes the drawings in the old directory along', async () => {
+    const existingBook = makeBook({ metaHash: getMetadataHash(TEST_METADATA) });
+    mockPartialMD5.mockResolvedValue('new-hash-456');
+    setupMockBookDoc();
+    const drawing = {
+      id: 'ink-1',
+      type: 'ink' as const,
+      cfi: 'epubcfi(/6/8!/4/2)',
+      note: '',
+      ink: [{ id: 's', color: '#000', width: 0.004, points: [[0.1, 0.2]] as [number, number][] }],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const files: Record<string, string> = {
+      'old-hash-123/config.json': '{"booknotes":[]}',
+      'old-hash-123/ink.json': packInkNotes([drawing]),
+    };
+    const fs = service.getFs();
+    fs.exists.mockImplementation(async (path: string) => path in files);
+    fs.readFile.mockImplementation(async (path: string) => files[path]);
+
+    const mockFile = new File(['new content'], 'test.epub', { type: 'application/epub+zip' });
+    await service.importBook(mockFile, [existingBook]);
+
+    const written = fs.writeFile.mock.calls.find(([path]) => path === 'new-hash-456/config.json');
+    expect(JSON.parse(written![2] as string).booknotes).toEqual([drawing]);
+  });
+
+  describe.each([
+    ['one copy', ['old-hash-123']],
+    ['two copies', ['old-hash-123', 'dup-hash']],
+  ])('drawings of %s the import retires', (_name, hashes) => {
+    const drawing = (id: string) => ({
+      id,
+      type: 'ink' as const,
+      cfi: 'epubcfi(/6/8!/4/2)',
+      note: '',
+      ink: [{ id: 's', color: '#000', width: 0.004, points: [[0.1, 0.2]] as [number, number][] }],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const importOver = async (files: Record<string, string>) => {
+      const metaHash = getMetadataHash(TEST_METADATA);
+      mockPartialMD5.mockResolvedValue('new-hash-456');
+      setupMockBookDoc();
+      const fs = service.getFs();
+      fs.exists.mockImplementation(async (path: string) => path in files || hashes.includes(path));
+      fs.readFile.mockImplementation(async (path: string) => {
+        if (files[path]) return files[path];
+        throw new Error(`cannot read ${path}`);
+      });
+      const mockFile = new File(['new content'], 'test.epub', { type: 'application/epub+zip' });
+      await service.importBook(
+        mockFile,
+        hashes.map((hash) => makeBook({ hash, metaHash })),
+      );
+      const written = fs.writeFile.mock.calls.find(([path]) => path === 'new-hash-456/config.json');
+      const { booknotes = [] } = JSON.parse(written![2] as string) as {
+        booknotes?: { id: string }[];
+      };
+      return {
+        drawings: booknotes.map(({ id }) => id).sort(),
+        removed: fs.removeDir.mock.calls.map(([path]) => path).sort(),
+      };
+    };
+
+    it('come along without a config beside them', async () => {
+      const files = Object.fromEntries(
+        hashes.map((hash) => [`${hash}/ink.json`, packInkNotes([drawing(hash)])]),
+      );
+      const { drawings, removed } = await importOver(files);
+      expect(drawings).toEqual([...hashes].sort());
+      expect(removed).toEqual([...hashes].sort());
+    });
+
+    it('stop the import when reading them fails, which leaves it all as it was', async () => {
+      const files = { 'old-hash-123/config.json': '{"booknotes":[]}', 'old-hash-123/ink.json': '' };
+      await expect(importOver(files)).rejects.toThrow('cannot read old-hash-123/ink.json');
+      const removed = service.getFs().removeDir.mock.calls.map(([path]) => path);
+      expect(removed.filter((path) => hashes.includes(path))).toEqual([]);
+    });
+
+    it('stay on disk when they are cut short', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { removed } = await importOver({
+        'old-hash-123/config.json': '{"booknotes":[]}',
+        'old-hash-123/ink.json': '{"version":1,"notes":[{"id":"cut o',
+      });
+      expect(removed).toEqual(hashes.filter((hash) => hash !== 'old-hash-123'));
+      warn.mockRestore();
+    });
   });
 
   it('copies paired audiobook files and rewrites their paths before removing the old hash', async () => {
@@ -734,6 +950,24 @@ describe('importBook metaHash aggregation', () => {
     expect(unrelated.deletedAt).toBeNull();
   });
 
+  it('hands over the rows it deletes, for a caller whose library has moved on', async () => {
+    const metaHash = getMetadataHash(TEST_METADATA);
+    const updated = makeBook({ hash: 'hash-1', metaHash });
+    const duplicate = makeBook({ hash: 'hash-2', metaHash });
+    mockPartialMD5.mockResolvedValue('new-hash');
+    setupMockBookDoc();
+
+    const retired: Book[] = [];
+    const mockFile = new File(['content'], 'test.epub', { type: 'application/epub+zip' });
+    await service.importBook(mockFile, [updated, duplicate], { retired });
+
+    expect(retired.map((b) => [b.hash, !!b.deletedAt])).toEqual([
+      ['hash-1', true],
+      ['hash-2', true],
+    ]);
+    expect(updated.hash).toBe('new-hash');
+  });
+
   it('should select base config with largest progress pagenum', async () => {
     const metaHash = getMetadataHash(TEST_METADATA);
 
@@ -853,6 +1087,30 @@ describe('importBook metaHash aggregation', () => {
     const shared = notes.find((n) => n.id === 'note-shared');
     expect(shared!.note).toBe('newer');
     expect(shared!.updatedAt).toBe(5);
+  });
+
+  // The merge deletes the duplicate's folder, and with it notes nobody read.
+  it("keeps a duplicate whose config can't be read", async () => {
+    const metaHash = getMetadataHash(TEST_METADATA);
+    const book1 = makeBook({ hash: 'hash-1', metaHash });
+    const book2 = makeBook({ hash: 'hash-2', metaHash });
+    mockPartialMD5.mockResolvedValue('new-hash');
+    setupMockBookDoc();
+
+    const fs = service.getFs();
+    fs.exists.mockImplementation(
+      async (path: string) => path.endsWith('/config.json') || ['hash-1', 'hash-2'].includes(path),
+    );
+    fs.readFile.mockImplementation(async (path: string) => {
+      if (path === 'hash-2/config.json') throw new Error('cannot be read');
+      return '{}';
+    });
+
+    const mockFile = new File(['content'], 'test.epub', { type: 'application/epub+zip' });
+    await expect(service.importBook(mockFile, [book1, book2])).rejects.toThrow('cannot be read');
+    expect(fs.removeDir).not.toHaveBeenCalled();
+    expect(book1).toMatchObject({ hash: 'hash-1', deletedAt: null });
+    expect(book2.deletedAt).toBeNull();
   });
 
   it('should handle configs with missing progress when merging', async () => {
@@ -1135,6 +1393,14 @@ describe('importBook PDF filename-aware dedup', () => {
 
     expect(book2).not.toBe(book1);
     expect(books.filter((b) => !b.deletedAt)).toHaveLength(2);
+    expect(book1).toMatchObject({
+      title: 'lecture-01',
+      originalFilename: 'lecture-01.pdf',
+      sourceTitle: PDF_METADATA.title,
+      metadata: PDF_METADATA,
+      metaHash: getMetadataHash(PDF_METADATA, 'lecture-01'),
+    });
+    expect(book2).toMatchObject({ title: 'lecture-02', originalFilename: 'lecture-02.pdf' });
   });
 
   it('still dedupes a PDF re-imported with the same filename and metadata', async () => {
@@ -1185,17 +1451,641 @@ describe('importBook PDF filename-aware dedup', () => {
     mockPartialMD5.mockResolvedValue(existingBook.hash);
     setupMockPdfDoc(changedMetadata);
     service.getFs().exists.mockImplementation(async (path: string) => path.endsWith('.pdf'));
+    service.getFs().stats.mockResolvedValue({ size: originalFile.size });
     service.getFs().openFile.mockResolvedValue(originalFile);
 
     const imported = await service.importBook(changedFile, [existingBook]);
 
     expect(imported).toBe(existingBook);
-    expect(existingBook.title).toBe(changedMetadata.title);
+    expect(existingBook).toMatchObject({
+      title: originalMetadata.title,
+      metaHash: getMetadataHash(originalMetadata, 'canon-r7-custom-buttons'),
+    });
+    expect(existingBook.originalFilename).toBeUndefined();
     expect(existingBook.sourceTitle).toBe(originalMetadata.title);
     expect(existingBook.author).toBe(changedMetadata.author);
     expect(existingBook.metadata).toEqual(changedMetadata);
     expect(existingBook.metadataUpdatedAt).toBe(existingBook.updatedAt);
     expect(service.getFs().openFile).not.toHaveBeenCalled();
+  });
+
+  it('preserves an edited PDF title and both hashes on reimport', async () => {
+    const books: Book[] = [];
+    mockPartialMD5.mockResolvedValue('pdf-hash');
+    setupMockPdfDoc();
+    const book = (await service.importBook(new File(['pdf'], 'Original.pdf'), books))!;
+    const originalMetaHash = book.metaHash;
+    book.title = 'My edited title';
+
+    setupMockPdfDoc({ ...PDF_METADATA, author: 'Updated author' });
+    const reimported = await service.importBook(new File(['pdf'], 'Renamed.pdf'), books);
+
+    expect(reimported).toBe(book);
+    expect(reimported).toMatchObject({
+      title: 'My edited title',
+      hash: 'pdf-hash',
+      metaHash: originalMetaHash,
+      originalFilename: 'Original.pdf',
+    });
+  });
+
+  it('preserves an existing PDF with no original filename on external reimport', async () => {
+    const legacy = makeBook({
+      hash: 'legacy-pdf',
+      format: 'PDF',
+      title: 'Existing title',
+      metaHash: 'existing-meta-hash',
+      sourceTitle: PDF_METADATA.title,
+    });
+    mockPartialMD5.mockResolvedValue(legacy.hash);
+    setupMockPdfDoc();
+    const reimported = await service.importBook(new File(['pdf'], 'New name.pdf'), [legacy]);
+    expect(reimported).toMatchObject({
+      title: 'Existing title',
+      hash: 'legacy-pdf',
+      metaHash: 'existing-meta-hash',
+    });
+    expect(reimported!.originalFilename).toBeUndefined();
+  });
+
+  it('keeps the original filename and PDF title when re-importing the managed copy', async () => {
+    mockPartialMD5.mockResolvedValue('pdf-hash-1');
+    setupMockPdfDoc();
+    const books: Book[] = [];
+    const book = await service.importBook(new File(['pdf'], 'Device_Manual_V2.1.PDF'), books);
+
+    service.getFs().openFile.mockResolvedValue(new File(['pdf'], 'PowerPoint Presentation.pdf'));
+    setupMockPdfDoc();
+    const reimported = await service.importBook(
+      '/library/Books/pdf-hash-1/PowerPoint Presentation.pdf',
+      books,
+    );
+
+    expect(reimported).toBe(book);
+    expect(reimported).toMatchObject({
+      originalFilename: 'Device_Manual_V2.1.PDF',
+      title: 'Device_Manual_V2.1',
+      sourceTitle: PDF_METADATA.title,
+    });
+  });
+
+  it.each([
+    'windows',
+    'macos',
+    'ios',
+    'linux',
+  ] as const)('preserves synced managed-copy identity using %s path comparison', async (osPlatform) => {
+    mockPartialMD5.mockResolvedValue('pdf-hash-1');
+    setupMockPdfDoc();
+    const imported = await service.importBook(new File(['pdf'], 'Device_Manual_V2.1.PDF'), []);
+    const dbBook = transformBookToDB(imported!, 'test-user');
+    const synced = transformBookFromDB({ ...dbBook, original_filename: undefined });
+    expect(synced.originalFilename).toBeUndefined();
+    service.getFs().getPrefix.mockResolvedValue('/library/Books');
+    service.getFs().openFile.mockResolvedValue(new File(['pdf'], 'PowerPoint Presentation.pdf'));
+    setupMockPdfDoc();
+    service.osPlatform = osPlatform;
+
+    const reimported = await service.importBook(
+      osPlatform === 'linux'
+        ? '/library/Books/pdf-hash-1/PowerPoint Presentation.pdf'
+        : '/LIBRARY/BOOKS/pdf-hash-1/POWERPOINT PRESENTATION.PDF',
+      [synced],
+    );
+
+    expect(reimported).toBe(synced);
+    expect(reimported).toMatchObject({
+      title: 'Device_Manual_V2.1',
+      metaHash: imported!.metaHash,
+      sourceTitle: PDF_METADATA.title,
+    });
+    expect(reimported!.originalFilename).toBeUndefined();
+  });
+
+  it.each([
+    ['EPUB', 'novel.epub'],
+    ['MOBI', 'novel.mobi'],
+    ['CBZ', 'comic.cbz'],
+    ['FB2', 'novel.fb2'],
+    ['MD', 'notes.md'],
+    ['HTML', 'article.html'],
+  ] as const)('saves the original basename for %s without replacing its metadata title', async (format, name) => {
+    mockPartialMD5.mockResolvedValue('book-hash');
+    mockOpen.mockResolvedValue({
+      format,
+      book: { metadata: { ...TEST_METADATA }, getCover: vi.fn().mockResolvedValue(null) },
+    });
+
+    const book = await service.importBook(new File(['book'], name), []);
+
+    expect(book).toMatchObject({ originalFilename: name, title: TEST_METADATA.title });
+  });
+
+  it.each([
+    ['/home/reader/manuals/安全 Manual.v2.pdf', '安全 Manual.v2.pdf'],
+    ['C:\\Users\\reader\\manuals\\Device_Manual.pdf', 'Device_Manual.pdf'],
+  ])('saves only the basename when importing %s', async (path, name) => {
+    mockPartialMD5.mockResolvedValue('pdf-hash');
+    setupMockPdfDoc();
+    service.getFs().openFile.mockResolvedValue(new File(['pdf'], name));
+
+    const book = await service.importBook(path, []);
+
+    expect(book).toMatchObject({ originalFilename: name, title: name.replace(/\.pdf$/, '') });
+  });
+
+  it.each([
+    'file',
+    'path',
+  ] as const)('keeps PDFs with question marks distinct when importing a %s', async (source) => {
+    const books: Book[] = [];
+    for (const revision of [1, 2]) {
+      const name = `manual?rev${revision}.pdf`;
+      mockPartialMD5.mockResolvedValue(`pdf-revision-${revision}`);
+      setupMockPdfDoc();
+      service.getFs().openFile.mockResolvedValue(new File(['pdf'], name));
+      const book = await service.importBook(
+        source === 'file' ? new File([`revision ${revision}`], name) : `/library/${name}`,
+        books,
+      );
+      expect(book).toMatchObject({
+        originalFilename: name,
+        title: `manual?rev${revision}`,
+        metaHash: getMetadataHash(PDF_METADATA, `manual?rev${revision}`),
+      });
+    }
+    expect(books.filter((book) => !book.deletedAt)).toHaveLength(2);
+  });
+
+  it.each([
+    'file',
+    'path',
+  ] as const)('preserves literal POSIX backslashes when importing a %s', async (source) => {
+    for (const edition of ['first', 'second']) {
+      const name = `${edition}\\chapter.pdf`;
+      mockPartialMD5.mockResolvedValue(`pdf-${edition}`);
+      setupMockPdfDoc();
+      service.getFs().openFile.mockResolvedValue(new File(['pdf'], name));
+      const book = await service.importBook(
+        source === 'file' ? new File([edition], name) : `/library/${name}`,
+        [],
+      );
+      expect(book).toMatchObject({
+        originalFilename: name,
+        title: `${edition}\\chapter`,
+        metaHash: getMetadataHash(PDF_METADATA, 'chapter'),
+      });
+    }
+  });
+
+  it.each([
+    ['https://example.com/manual.pdf?token=abc.def', undefined, 'manual.pdf'],
+    ['https://example.com/manual.pdf#page=2', undefined, 'manual.pdf'],
+    ['https://example.com/manual.pdf?token=abc.def#page=2', undefined, 'manual.pdf'],
+    ['https://example.com/manual.pdf#page=2', 'resolved?edition#1.pdf', 'resolved?edition#1.pdf'],
+    ['https://example.com/C%2B%2B.pdf', undefined, 'C++.pdf'],
+    ['https://example.com/manual.pdf?type=application/pdf', undefined, 'manual.pdf'],
+    ['https://example.com/manual.pdf?token=%FF', undefined, 'manual.pdf'],
+    ['https://example.com/manual%FF.pdf', undefined, 'manual%FF.pdf'],
+    ['https://example.com/one%5Cpart.pdf', undefined, 'one\\part.pdf'],
+    ['https://example.com/two%5Cpart.pdf', undefined, 'two\\part.pdf'],
+  ])('uses a clean URL fallback for %s while preserving resolved filename %s', async (url, resolvedFilename, name) => {
+    mockPartialMD5.mockResolvedValue('pdf-hash');
+    setupMockPdfDoc();
+    const web = new WebAppService();
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(null, {
+        headers: { 'content-length': '3', 'content-type': 'application/pdf' },
+      }),
+    );
+    const file = await web.fs.openFile(url, 'None', resolvedFilename, fetcher);
+    service.getFs().openFile.mockResolvedValue(file);
+
+    const book = await service.importBook(url, []);
+    const title = name.slice(0, -4);
+    expect(book).toMatchObject({
+      originalFilename: name,
+      title,
+      metaHash: getMetadataHash(PDF_METADATA, title.replace(/\\/g, '/').split('/').pop()),
+    });
+  });
+
+  it('keeps decoded URL slashes in the displayed import filename', async () => {
+    const web = new WebAppService();
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(null, {
+        headers: { 'content-length': '3', 'content-type': 'application/pdf' },
+      }),
+    );
+    for (const prefix of ['one', 'two']) {
+      const url = `https://example.com/${prefix}%2Fpart.pdf`;
+      const file = await web.fs.openFile(url, 'None', undefined, fetcher);
+      service.getFs().openFile.mockResolvedValue(file);
+      mockPartialMD5.mockResolvedValue(`pdf-${prefix}`);
+      setupMockPdfDoc();
+
+      const book = await service.importBook(url, []);
+
+      expect(book).toMatchObject({
+        originalFilename: `${prefix}/part.pdf`,
+        title: `${prefix}/part`,
+        metaHash: getMetadataHash(PDF_METADATA, 'part'),
+      });
+    }
+  });
+
+  it('uses the existing metadata hash calculation for an extensionless PDF', async () => {
+    mockPartialMD5.mockResolvedValue('pdf-download');
+    setupMockPdfDoc();
+    const book = await service.importBook(new File(['pdf'], 'download'), []);
+    expect(book).toMatchObject({
+      hash: 'pdf-download',
+      title: 'download',
+      originalFilename: 'download',
+      metaHash: getMetadataHash(PDF_METADATA, 'download'),
+    });
+  });
+
+  it('keeps a legacy PDF metadata hash and its batch index unchanged', async () => {
+    const legacyHash = getMetadataHash(PDF_METADATA, 'download');
+    const legacy: Book = {
+      hash: 'legacy-pdf',
+      format: 'PDF',
+      title: 'download',
+      sourceTitle: PDF_METADATA.title,
+      author: PDF_METADATA.author,
+      metadata: PDF_METADATA,
+      metaHash: legacyHash,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const books = [legacy];
+    const lookupIndex = buildBookLookupIndex(books);
+    mockPartialMD5.mockResolvedValue('legacy-pdf');
+    setupMockPdfDoc();
+    await service.importBook(new File(['pdf'], 'download'), books, { lookupIndex });
+
+    expect(legacy.metaHash).toBe(legacyHash);
+    expect(lookupIndex.byMetaKey.get(`${legacyHash}:PDF`)).toEqual([legacy]);
+    expect(books.filter((book) => !book.deletedAt)).toHaveLength(1);
+    expect(legacy.hash).toBe('legacy-pdf');
+    expect(service.getFs().removeDir).not.toHaveBeenCalled();
+  });
+
+  it('keeps PDF title and hashes when its managed filename is sanitized', async () => {
+    const books: Book[] = [];
+    mockPartialMD5.mockResolvedValue('untitled-download');
+    setupMockPdfDoc({ ...PDF_METADATA, title: '' });
+    const book = await service.importBook(new File(['pdf'], 'download?rev1'), books);
+    const originalMetaHash = book!.metaHash;
+    const originalTitle = book!.title;
+
+    setupMockPdfDoc({ ...PDF_METADATA, title: '' });
+    service.getFs().openFile.mockResolvedValue(new File(['pdf'], 'download_rev1.pdf'));
+    const reimported = await service.importBook(
+      '/library/Books/untitled-download/download_rev1.pdf',
+      books,
+    );
+    expect(reimported!.title).toEqual(originalTitle);
+    expect(reimported!.metaHash).toBe(originalMetaHash);
+    expect(reimported!.originalFilename).toBe('download?rev1');
+  });
+
+  it('saves the resolved Android provider name instead of the opaque content URI', async () => {
+    mockPartialMD5.mockResolvedValue('pdf-hash');
+    setupMockPdfDoc();
+    service.getFs().openFile.mockResolvedValue(new File(['pdf'], 'Original Manual.pdf'));
+
+    const book = await service.importBook(
+      'content://com.android.providers.downloads.documents/document/7421',
+      [],
+    );
+
+    expect(book).toMatchObject({
+      originalFilename: 'Original Manual.pdf',
+      title: 'Original Manual',
+      metaHash: getMetadataHash(PDF_METADATA, 'Original Manual'),
+    });
+  });
+
+  it('preserves the unmodified basename before removing a download duplicate marker', async () => {
+    mockPartialMD5.mockResolvedValue('pdf-hash');
+    setupMockPdfDoc();
+
+    const book = await service.importBook(new File(['pdf'], 'manual.pdf (1)'), []);
+
+    expect(book).toMatchObject({ originalFilename: 'manual.pdf (1)', title: 'manual' });
+  });
+
+  // Issue #7313: web-novel downloaders save each chapter as its own HTML file
+  // carrying the book's title and author, so metadata alone merges chapters.
+  it('imports HTML chapters with identical metadata as separate books', async () => {
+    const books: Book[] = [];
+    for (const name of ['0001.html', '0002.htm']) {
+      mockPartialMD5.mockResolvedValue(`html-${name}`);
+      mockOpen.mockResolvedValue({
+        book: { metadata: { ...PDF_METADATA }, getCover: vi.fn().mockResolvedValue(null) },
+        format: 'HTML',
+      });
+      const book = await service.importBook(new File(['chapter'], name), books);
+      expect(book!.metaHash).toBe(getMetadataHash(PDF_METADATA, name.replace(/\..*$/, '')));
+    }
+    expect(books.filter((b) => !b.deletedAt)).toHaveLength(2);
+  });
+
+  it('salts the metaHash when re-importing an HTML book that has none', async () => {
+    const books: Book[] = [makeBook({ hash: 'html-old', format: 'HTML' })];
+    mockPartialMD5.mockResolvedValue('html-old');
+    mockOpen.mockResolvedValue({
+      book: { metadata: { ...PDF_METADATA }, getCover: vi.fn().mockResolvedValue(null) },
+      format: 'HTML',
+    });
+
+    const book = await service.importBook(new File(['chapter'], '0003.html'), books);
+
+    expect(book!.metaHash).toBe(getMetadataHash(PDF_METADATA, '0003'));
+  });
+
+  it('refreshBookMetadata preserves the salted metaHash for HTML', async () => {
+    const book = makeBook({ hash: 'html-hash', format: 'HTML', metaHash: 'salted-import-hash' });
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(true);
+    fs.openFile.mockResolvedValue(new File(['html'], 'Test Book.html'));
+    mockOpen.mockResolvedValue({
+      book: { metadata: { ...PDF_METADATA }, getCover: vi.fn().mockResolvedValue(null) },
+      format: 'HTML',
+    });
+
+    await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+
+    expect(book.metaHash).toBe('salted-import-hash');
+  });
+
+  describe('comic series from the file name (#9239)', () => {
+    const openComic = (series?: { name: string; position: string }) =>
+      mockOpen.mockImplementation(async () => ({
+        format: 'CBZ',
+        book: {
+          metadata: { title: 'comic', author: '', language: 'en', belongsTo: series && { series } },
+          getCover: vi.fn().mockResolvedValue(null),
+        },
+      }));
+    const importComic = (name: string, books: Book[] = []) => {
+      mockPartialMD5.mockResolvedValue('comic-hash');
+      return service.importBook(new File(['comic'], name), books);
+    };
+
+    it('fills in the series, volume and chapter when the archive names none', async () => {
+      openComic();
+      const book = await importComic('Night Rail Vol. 1 Ch. 5.cbz');
+      expect(book!.metadata).toMatchObject({
+        series: 'Night Rail',
+        seriesIndex: 5,
+        belongsTo: { series: { name: 'Night Rail', volume: '1', position: '5' } },
+      });
+    });
+
+    it('keeps the series the archive names', async () => {
+      openComic({ name: 'Ink Harbor', position: '12a' });
+      const book = await importComic('Night Rail Vol. 1 Ch. 5.cbz');
+      expect(book!.metadata).toMatchObject({ series: 'Ink Harbor', seriesIndex: 12 });
+    });
+
+    it.each([
+      ['the stored file name', 'Paper Moon 100.cbz', 100],
+      ['the file itself when an older row has no name', undefined, 7],
+    ])('reads %s on import and on Refresh Metadata', async (_label, originalFilename, index) => {
+      openComic();
+      const books = [(await importComic('Paper Moon 100.cbz'))!];
+      books[0]!.originalFilename = originalFilename;
+
+      const book = (await importComic('Paper Moon 007.cbz', books))!;
+      expect(book.metadata).toMatchObject({ series: 'Paper Moon', seriesIndex: index });
+
+      const fs = service.getFs();
+      fs.exists.mockResolvedValue(true);
+      fs.openFile.mockResolvedValue(new File(['comic'], 'Paper Moon 007.cbz'));
+      await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+      expect(book.metadata).toMatchObject({ series: 'Paper Moon', seriesIndex: index });
+    });
+  });
+
+  it("refreshBookMetadata keeps the book's own KOSync file name (#7864)", async () => {
+    const book = makeBook({
+      hash: 'epub-hash',
+      metadata: { ...PDF_METADATA, kosyncFilename: 'Author - Title.epub' },
+    });
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(true);
+    fs.openFile.mockResolvedValue(new File(['epub'], 'Test Book.epub'));
+    mockOpen.mockResolvedValue({
+      book: { metadata: { ...PDF_METADATA }, getCover: vi.fn().mockResolvedValue(null) },
+      format: 'EPUB',
+    });
+
+    await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+
+    expect(book.metadata?.kosyncFilename).toBe('Author - Title.epub');
+  });
+
+  describe("Refresh Metadata on a catalog's book", () => {
+    const FILE_METADATA = {
+      title: 'File Title',
+      author: 'File Author',
+      language: 'en',
+      publisher: 'File Press',
+      subject: ['File Subject'],
+      identifier: 'urn:isbn:9780316769488',
+      belongsTo: { series: { name: 'File Series', position: '9', total: '12' } },
+    };
+    const openFile = (metadata = FILE_METADATA) =>
+      mockOpen.mockImplementation(async () => ({
+        format: 'EPUB',
+        book: { metadata: structuredClone(metadata), getCover: vi.fn().mockResolvedValue(null) },
+      }));
+    const refresh = async (book: Book) => {
+      const fs = service.getFs();
+      fs.exists.mockResolvedValue(true);
+      fs.openFile.mockResolvedValue(new File(['epub'], 'Test Book.epub'));
+      await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+    };
+    const importFile = async (books: Book[] = []) => {
+      mockPartialMD5.mockResolvedValue('catalog-hash');
+      return (await service.importBook(new File(['epub'], 'Test Book.epub'), books))!;
+    };
+    // The library is stored and synced as JSON.
+    const reload = (book: Book): Book => JSON.parse(JSON.stringify(book));
+
+    it('merges the feed and the file again, as the download did', async () => {
+      openFile();
+      const downloaded = await importFile();
+      applyOPDSMetadata(downloaded, {
+        title: 'Feed Title',
+        language: 'fr',
+        subject: ['Feed Subject'],
+        series: 'Feed Series',
+        identifier: 'urn:uuid:feed-entry',
+      });
+
+      const book = reload(downloaded);
+      book.title = 'My Title';
+      await refresh(book);
+      await refresh(book);
+
+      expect(book.metadata).toMatchObject({
+        title: 'Feed Title',
+        author: 'File Author',
+        publisher: 'File Press',
+        subject: ['Feed Subject'],
+        series: 'Feed Series',
+        isbn: '9780316769488',
+      });
+      expect(reload(book).metadata).toEqual(reload(downloaded).metadata);
+      expect(book.primaryLanguage).toBe('fr');
+      expect(book.metaHash).toBe(downloaded.metaHash);
+      expect(book.title).toBe('My Title');
+    });
+
+    it("keeps the feed's series over the one in a comic's file name", async () => {
+      mockOpen.mockImplementation(async () => ({
+        format: 'CBZ',
+        book: {
+          metadata: { title: 'comic', author: '', language: 'en' },
+          getCover: vi.fn().mockResolvedValue(null),
+        },
+      }));
+      mockPartialMD5.mockResolvedValue('comic-hash');
+      const book = (await service.importBook(new File(['comic'], 'Night Rail 005.cbz'), []))!;
+      expect(book.metadata).toMatchObject({ series: 'Night Rail', seriesIndex: 5 });
+      applyOPDSMetadata(book, { series: 'Feed Series', seriesIndex: 2 });
+
+      await refresh(book);
+
+      expect(book.metadata).toMatchObject({ series: 'Feed Series', seriesIndex: 2 });
+      expect(book.metadata?.belongsTo?.series).toBeUndefined();
+    });
+
+    it("picks up the file's changes in the fields the feed does not send", async () => {
+      openFile();
+      const book = await importFile();
+      applyOPDSMetadata(book, { subject: ['Feed Subject'] });
+
+      openFile({ ...FILE_METADATA, publisher: 'New Press', subject: ['New Subject'] });
+      await refresh(book);
+
+      expect(book.metadata).toMatchObject({
+        publisher: 'New Press',
+        subject: ['Feed Subject'],
+        series: 'File Series',
+        seriesIndex: 9,
+      });
+    });
+
+    it('keeps the fields edited in Book Details, over the feed and the file', async () => {
+      openFile();
+      const book = await importFile();
+      applyOPDSMetadata(book, { subject: ['Feed Subject'], description: 'Feed description' });
+      book.metadata = markMetadataEdits(book.metadata!, {
+        ...book.metadata!,
+        title: 'My Title',
+        language: 'fr',
+        subject: ['My Subject'],
+        publisher: '',
+      });
+
+      openFile({ ...FILE_METADATA, publisher: 'New Press' });
+      const refreshed = reload(book);
+      await refresh(refreshed);
+      await refresh(refreshed);
+
+      expect(refreshed.metadata).toMatchObject({
+        title: 'My Title',
+        subject: ['My Subject'],
+        publisher: '',
+        // Not edited: the feed's and the file's.
+        description: 'Feed description',
+        author: 'File Author',
+        series: 'File Series',
+        seriesIndex: 9,
+        // What each edit now replaces.
+        original: {
+          title: 'File Title',
+          language: 'en',
+          subject: ['Feed Subject'],
+          publisher: 'New Press',
+        },
+      });
+      expect(refreshed.primaryLanguage).toBe('fr');
+      expect(refreshed.metaHash).toBe(book.metaHash);
+    });
+
+    it("does not number an edited series with the file's index", async () => {
+      openFile();
+      const book = await importFile();
+      book.metadata = markMetadataEdits(book.metadata!, {
+        ...book.metadata!,
+        series: 'My Series',
+        seriesIndex: undefined,
+        seriesTotal: undefined,
+      });
+      const refreshed = reload(book);
+      await refresh(refreshed);
+      expect(refreshed.metadata?.series).toBe('My Series');
+      expect(refreshed.metadata?.seriesIndex).toBeUndefined();
+      expect(refreshed.metadata?.seriesTotal).toBeUndefined();
+    });
+
+    it('forgets the feed once the book is imported again from a file', async () => {
+      openFile();
+      const books = [await importFile()];
+      applyOPDSMetadata(books[0]!, { series: 'Feed Series' });
+
+      const book = await importFile(books);
+      await refresh(book);
+
+      expect(book.metadata).toMatchObject({ series: 'File Series', seriesIndex: 9 });
+    });
+  });
+
+  it.each([
+    ['no title', ''],
+    ['its file name for a title', 'My: File.epub'],
+  ])('refreshBookMetadata names a file with %s after the file, as the import does', async (_label, title) => {
+    mockOpen.mockImplementation(async () => ({
+      book: { metadata: { ...PDF_METADATA, title }, getCover: vi.fn().mockResolvedValue(null) },
+      format: 'EPUB',
+    }));
+    mockPartialMD5.mockResolvedValue('untitled-hash');
+    const book = (await service.importBook(new File(['epub'], 'My: File.epub'), []))!;
+    expect(book.metadata?.title).toBe('My: File');
+    const { metaHash } = book;
+
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(true);
+    // The stored copy's name leaves out characters a file system refuses.
+    fs.openFile.mockResolvedValue(new File(['epub'], 'My_ File.epub'));
+    await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+
+    expect(book.metadata?.title).toBe('My: File');
+    expect(book.metaHash).toBe(metaHash);
+  });
+
+  it("refreshBookMetadata keeps the ISBN in the file's identifier, as the import does", async () => {
+    const metadata = { ...PDF_METADATA, identifier: 'urn:isbn:9780316769488' };
+    mockOpen.mockImplementation(async () => ({
+      book: { metadata: { ...metadata }, getCover: vi.fn().mockResolvedValue(null) },
+      format: 'EPUB',
+    }));
+    mockPartialMD5.mockResolvedValue('isbn-hash');
+    const book = (await service.importBook(new File(['epub'], 'Test Book.epub'), []))!;
+    expect(book.metadata?.isbn).toBe('9780316769488');
+
+    const fs = service.getFs();
+    fs.exists.mockResolvedValue(true);
+    fs.openFile.mockResolvedValue(new File(['epub'], 'Test Book.epub'));
+    await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+
+    expect(book.metadata?.isbn).toBe('9780316769488');
   });
 
   it('refreshBookMetadata preserves the salted metaHash for PDFs', async () => {
@@ -1411,6 +2301,175 @@ describe('importBook volatile-identifier dedup (issue #5959)', () => {
     expect(books.filter((b) => !b.deletedAt)).toHaveLength(1);
   });
 
+  describe('when the library shows another title or author than the file', () => {
+    /** The book as its first import left it, then changed by `change`. */
+    const importedThen = async (change: (book: Book) => void | Promise<void>) => {
+      const books: Book[] = [];
+      mockPartialMD5.mockResolvedValue('old-file-hash');
+      setupMockBookDoc(OLD_METADATA);
+      const file = new File(['fic'], 'The_Amazing_Traveling.epub');
+      const book = (await service.importBook(file, books))!;
+      await change(book);
+      return { book, books };
+    };
+    const edit = (book: Book, changes: Partial<BookMetadata>) => {
+      book.metadata = markMetadataEdits(book.metadata!, { ...book.metadata!, ...changes });
+      book.title = formatTitle(book.metadata.title);
+      book.author = formatAuthors(book.metadata.author);
+    };
+    const refresh = async (book: Book) => {
+      const fs = service.getFs();
+      fs.openFile.mockResolvedValue(new File(['fic'], 'fic.epub'));
+      fs.exists.mockResolvedValue(true);
+      await refreshBookMetadata(fs as unknown as Parameters<typeof refreshBookMetadata>[0], book);
+      fs.exists.mockResolvedValue(false);
+    };
+    const importUpdate = (books: Book[], useIndex: boolean, metadata = NEW_METADATA) => {
+      mockPartialMD5.mockResolvedValue('new-file-hash');
+      setupMockBookDoc(metadata);
+      return service.importBook(
+        new File(['updated fic'], 'The_Amazing_Traveling.epub'),
+        books,
+        useIndex ? { lookupIndex: buildBookLookupIndex(books) } : {},
+      );
+    };
+    const live = (books: Book[]) => books.filter((b) => !b.deletedAt);
+    const feed = { title: 'Circus, Part 2', author: 'Ash, Kicster', identifier: 'tag:feed,2' };
+
+    it.each([
+      ['edited', (book: Book) => edit(book, { title: 'Circus 2', author: 'Kicster Ash' })],
+      ['set by the catalog', (book: Book) => applyOPDSMetadata(book, feed)],
+      [
+        'set by the catalog, refreshed and edited',
+        async (book: Book) => {
+          applyOPDSMetadata(book, feed);
+          await refresh(book);
+          edit(book, { title: 'Circus 2' });
+        },
+      ],
+      [
+        'edited before edits were recorded',
+        (book: Book) => {
+          book.metadata = { ...book.metadata!, title: 'Circus 2' };
+        },
+      ],
+    ])('updates a book whose details were %s', async (_label, change) => {
+      for (const useIndex of [false, true]) {
+        const { book, books } = await importedThen(change);
+        expect(await importUpdate(books, useIndex)).toBe(book);
+        expect(live(books)).toHaveLength(1);
+      }
+    });
+
+    it('keeps the edits when a newer export updates the book', async () => {
+      const mine = { title: 'Circus 2', author: 'Kicster Ash', series: 'Circus', seriesIndex: 2 };
+      const { book, books } = await importedThen((b) => edit(b, mine));
+      await importUpdate(books, true, { ...NEW_METADATA, language: 'fr' });
+
+      expect(book).toMatchObject({
+        hash: 'new-file-hash',
+        title: 'Circus 2',
+        author: 'Kicster Ash',
+      });
+      expect(book).toMatchObject({ sourceTitle: AO3_TITLE, primaryLanguage: 'fr' });
+      expect(book.metadata).toMatchObject({ ...mine, language: 'fr' });
+      expect(book.metadata!.original).toMatchObject({ title: AO3_TITLE, author: 'KicsterAsh' });
+    });
+
+    it('keeps the edits when the newer export is downloaded from the catalog', async () => {
+      const mine = { title: 'Circus 2', description: 'My notes' };
+      const { book, books } = await importedThen((b) => {
+        applyOPDSMetadata(b, feed);
+        edit(b, mine);
+      });
+      await importUpdate(books, true);
+      applyOPDSMetadata(book, { ...feed, title: 'Circus, Part Two', subject: ['Fair'] });
+
+      expect(book).toMatchObject({ title: 'Circus 2', author: 'Ash, Kicster' });
+      expect(book.metadata).toMatchObject({ ...mine, subject: ['Fair'] });
+      // What a reset puts back: the catalog's title, and no description.
+      expect(book.metadata!.original).toEqual({ title: 'Circus, Part Two', description: null });
+      expect(await importUpdate(books, true)).toBe(book);
+    });
+
+    it('drops the edits when the same file is imported again', async () => {
+      const { book, books } = await importedThen((b) => edit(b, { title: 'Circus 2' }));
+      mockPartialMD5.mockResolvedValue('old-file-hash');
+      expect(await service.importBook(new File(['fic'], 'fic.epub'), books)).toBe(book);
+      expect(book.title).toBe(AO3_TITLE);
+      expect(book.metadata).toEqual(OLD_METADATA);
+    });
+
+    it.each([
+      ['', (book: Book, title: string) => edit(book, { title })],
+      [
+        ' before edits were recorded',
+        (book: Book, title: string) => {
+          book.metadata = { ...book.metadata!, title };
+        },
+      ],
+    ])('does not take over a book that was only renamed to the title of the new file%s', async (_label, rename) => {
+      const other = { ...NEW_METADATA, title: 'A Completely Different Fic' };
+      for (const useIndex of [false, true]) {
+        const { book, books } = await importedThen((book) => rename(book, other.title));
+        expect(await importUpdate(books, useIndex, other)).not.toBe(book);
+        expect(live(books)).toHaveLength(2);
+      }
+    });
+
+    it.each([
+      ['the library', refresh],
+      [
+        'Book Details, which saves the metadata alone',
+        async (book: Book) => {
+          const refreshed = { ...book };
+          await refresh(refreshed);
+          Object.assign(book, getBookWithUpdatedMetadata(book, { ...refreshed.metadata! }));
+        },
+      ],
+    ])('does not take over a book by the title its file had before a refresh from %s', async (_label, refreshFrom) => {
+      const retitle = async (book: Book) => {
+        setupMockBookDoc({ ...OLD_METADATA, title: 'The Final Title' });
+        await refreshFrom(book);
+      };
+      for (const useIndex of [false, true]) {
+        const { book, books } = await importedThen(retitle);
+        expect(book.metadata!.title).toBe('The Final Title');
+        expect(await importUpdate(books, useIndex)).not.toBe(book);
+        expect(live(books)).toHaveLength(2);
+      }
+    });
+
+    it("does not pair the file's title with an author edited before edits were recorded", async () => {
+      const other = { ...NEW_METADATA, author: 'Another Author' };
+      const editBoth = (book: Book) => {
+        book.metadata = { ...book.metadata!, title: 'Circus 2', author: other.author };
+      };
+      for (const useIndex of [false, true]) {
+        const { book, books } = await importedThen(editBoth);
+        expect(await importUpdate(books, useIndex, other)).not.toBe(book);
+        expect(live(books)).toHaveLength(2);
+      }
+    });
+
+    it('keeps both books when one batch brings the shown title and the title in the file', async () => {
+      const { book, books } = await importedThen((book) => {
+        book.metadata = { ...book.metadata!, title: 'Circus 2' };
+      });
+      const lookupIndex = buildBookLookupIndex(books);
+      const add = (title: string, uuid: string) => {
+        mockPartialMD5.mockResolvedValue(`hash-${uuid}`);
+        setupMockBookDoc({ ...metadataWithUuid(uuid), title });
+        return service.importBook(new File(['fic'], 'fic.epub'), books, { lookupIndex });
+      };
+      const other = await add('Circus 2', '1b0e0f9c-3d0c-4d0e-9c55-0d5f0a6f1c11');
+      expect(other).not.toBe(book);
+      expect(await add(AO3_TITLE, '2c1f1a0d-4e1d-4e1f-8d66-1e6a1b7a2d22')).toBe(book);
+      expect(await add('Circus 2', '3d2a2b1e-5f2e-4f2a-9e77-2f7b2c8b3e33')).toBe(other);
+      expect(live(books)).toHaveLength(2);
+    });
+  });
+
   it('keeps different works apart even when both carry a random uuid', async () => {
     const otherMetadata = { ...NEW_METADATA, title: 'A Completely Different Fic' };
     const existingBook = makeBook({
@@ -1560,5 +2619,86 @@ describe('importBook volatile-identifier dedup (issue #5959)', () => {
 
     expect(second).not.toBe(first);
     expect(books.filter((b) => !b.deletedAt)).toHaveLength(2);
+  });
+
+  // Issue #7150: an FB2's document-info id is a GUID its editor mints once for
+  // the document and keeps across revisions, so it tells two FB2s with the
+  // same title and author apart rather than marking a throwaway export.
+  it('keeps two FB2 documents of the same title apart (issue #7150)', async () => {
+    const fb2Metadata = (id: string) => ({
+      title: 'Реквием для убийцы',
+      author: [{ name: 'Джеймс Хэдли Чейз', sortAs: 'Чейз, Джеймс Хэдли' }],
+      language: 'ru',
+      identifier: id,
+    });
+    const setupMockFb2Doc = (metadata: Record<string, unknown>) => {
+      mockOpen.mockResolvedValue({
+        book: { metadata, getCover: vi.fn().mockResolvedValue(null) },
+        format: 'FB2',
+      });
+    };
+    const books: Book[] = [];
+    const lookupIndex = buildBookLookupIndex(books);
+
+    mockPartialMD5.mockResolvedValue('fb2-hash-1');
+    setupMockFb2Doc(fb2Metadata('BBF748F5-2994-4DE2-B907-6C2B05324A92'));
+    const first = await service.importBook(
+      new File(['ocr 2012'], '041 1957 Реквием для убийцы.fb2'),
+      books,
+      { lookupIndex },
+    );
+
+    mockPartialMD5.mockResolvedValue('fb2-hash-2');
+    setupMockFb2Doc(fb2Metadata('A75CD08C-B1D1-4F5C-BAEF-13EEAF130115'));
+    const second = await service.importBook(
+      new File(['fb tools 2006'], '041 1957 Реквием для убийцы 2.fb2'),
+      books,
+      { lookupIndex },
+    );
+
+    expect(second).not.toBe(first);
+    expect(books.filter((b) => !b.deletedAt).map((b) => b.hash)).toEqual([
+      'fb2-hash-1',
+      'fb2-hash-2',
+    ]);
+  });
+});
+
+describe('importBook narration badge', () => {
+  const importNarrated = async (audioBytes: number, books: Book[] = []) => {
+    const service = new TestAppService();
+    service.getFs().exists.mockResolvedValue(false);
+    service.getFs().readFile.mockResolvedValue('{}');
+    mockPartialMD5.mockResolvedValue(`narrated-${audioBytes}`);
+    mockOpen.mockResolvedValue({
+      format: 'EPUB',
+      book: {
+        metadata: { ...TEST_METADATA },
+        getCover: vi.fn().mockResolvedValue(null),
+        sections: [{ id: 'ch1.xhtml', mediaOverlay: { href: 'ch1.smil', id: 'smil1' } }],
+        loadText: async () =>
+          '<smil><body><par><text src="ch1.xhtml#s1"/><audio src="ch1.mp3" clipEnd="3s"/></par></body></smil>',
+        loadBlob: vi.fn(),
+        getSize: () => audioBytes,
+      },
+    });
+    return service.importBook(new File(['book'], 'narrated.epub'), books);
+  };
+
+  it('marks a book that carries its recording, not one whose audio was stripped (#8598)', async () => {
+    expect((await importNarrated(4096))!.hasNarration).toBe(true);
+    expect((await importNarrated(0))!.hasNarration).toBeUndefined();
+  });
+
+  it('updates the badge of a book already in the library (#8598)', async () => {
+    const books: Book[] = [];
+    const row = await importNarrated(0, books);
+    row!.hasNarration = true;
+
+    // The same file again, then another edition of the same book.
+    expect(await importNarrated(0, books)).toBe(row);
+    expect(row!.hasNarration).toBeUndefined();
+    expect(await importNarrated(4096, books)).toBe(row);
+    expect(row!.hasNarration).toBe(true);
   });
 });

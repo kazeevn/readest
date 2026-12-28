@@ -2,6 +2,20 @@ import { create } from 'zustand';
 import { BookProgress } from '@/types/book';
 
 /**
+ * A page a native page turn paints under its cover to capture it (paginator
+ * `previewPage`). The capture takes in the running header and footer
+ * (#8068), so while it is set they show this page, not the reading position.
+ * Display only: nothing takes it as reading progress.
+ */
+export interface PagePreview {
+  progress: BookProgress;
+  // The renderer's page, pages and atEnd once on this page.
+  page: number;
+  pages: number;
+  atEnd: boolean;
+}
+
+/**
  * Per-book reading progress, kept in its own store so that high-frequency
  * `setProgress` writes (fired once per page turn / scroll snap) do not
  * notify every component subscribed to `useReaderStore()`.
@@ -55,10 +69,12 @@ import { BookProgress } from '@/types/book';
 interface ReaderProgressState {
   // Keyed by book view key (matches readerStore.viewStates keys).
   progresses: { [key: string]: BookProgress | null };
+  previews: { [key: string]: PagePreview | null };
 }
 
 export const useReaderProgressStore = create<ReaderProgressState>(() => ({
   progresses: {},
+  previews: {},
 }));
 
 /**
@@ -75,13 +91,43 @@ export const getBookProgress = (key: string | null): BookProgress | null => {
  * Imperative write — performs zustand setState only for this small store,
  * so subscribers to `useReaderStore()` are NOT touched.
  */
+const sameRange = (a: Range, b: Range) =>
+  a === b ||
+  (a.startContainer === b.startContainer &&
+    a.startOffset === b.startOffset &&
+    a.endContainer === b.endContainer &&
+    a.endOffset === b.endOffset);
+
+// Equal fields, objects compared one level down (foliate builds new page objects per relocate).
+const sameProgress = (a: BookProgress, b: BookProgress) =>
+  (Object.keys(a) as (keyof BookProgress)[]).every((k) => {
+    const x = a[k];
+    const y = b[k];
+    if (k === 'range') return !!x && !!y && sameRange(x as Range, y as Range);
+    if (x && y && typeof x === 'object' && typeof y === 'object') {
+      const xs = x as Record<string, unknown>;
+      const ys = y as Record<string, unknown>;
+      return (
+        Object.keys(xs).length === Object.keys(ys).length &&
+        Object.keys(xs).every((f) => xs[f] === ys[f])
+      );
+    }
+    return x === y;
+  }) && Object.keys(a).length === Object.keys(b).length;
+
 export const setBookProgress = (key: string, progress: BookProgress | null) => {
-  useReaderProgressStore.setState((state) => ({
-    progresses: {
-      ...state.progresses,
-      [key]: progress,
-    },
-  }));
+  useReaderProgressStore.setState((state) => {
+    const current = state.progresses[key];
+    // foliate repeats a page turn's relocate once its scroll settles: the same position, in new
+    // objects, must not re-render the progress readers again
+    if (current && progress && sameProgress(current, progress)) return state;
+    return {
+      progresses: {
+        ...state.progresses,
+        [key]: progress,
+      },
+    };
+  });
 };
 
 /**
@@ -90,12 +136,25 @@ export const setBookProgress = (key: string, progress: BookProgress | null) => {
  */
 export const clearBookProgress = (key: string) => {
   useReaderProgressStore.setState((state) => {
-    if (!(key in state.progresses)) return state;
-    const next = { ...state.progresses };
-    delete next[key];
-    return { progresses: next };
+    if (!(key in state.progresses) && !(key in state.previews)) return state;
+    const progresses = { ...state.progresses };
+    const previews = { ...state.previews };
+    delete progresses[key];
+    delete previews[key];
+    return { progresses, previews };
   });
 };
+
+export const setPagePreview = (key: string, preview: PagePreview | null) => {
+  useReaderProgressStore.setState((state) =>
+    (state.previews[key] ?? null) === preview
+      ? state
+      : { previews: { ...state.previews, [key]: preview } },
+  );
+};
+
+export const usePagePreview = (key: string): PagePreview | null =>
+  useReaderProgressStore((s) => s.previews[key] ?? null);
 
 /**
  * Reactive subscription — components that need to re-render when this
@@ -106,3 +165,18 @@ export const clearBookProgress = (key: string) => {
 export const useBookProgress = (key: string | null): BookProgress | null => {
   return useReaderProgressStore((s) => (key ? (s.progresses[key] ?? null) : null));
 };
+
+/**
+ * What `select` takes from this book's progress (undefined before the first relocate, and for a
+ * null key): re-renders only when that value changes. A page turn writes a new progress object,
+ * so a component that shows only the section, or nothing until a feature is in use (a null key),
+ * skips the turns that leave its value alone.
+ */
+export const useBookProgressValue = <T>(
+  key: string | null,
+  select: (progress: BookProgress) => T,
+): T | undefined =>
+  useReaderProgressStore((s) => {
+    const progress = key ? s.progresses[key] : null;
+    return progress ? select(progress) : undefined;
+  });

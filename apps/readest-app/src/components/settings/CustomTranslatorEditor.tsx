@@ -1,10 +1,15 @@
 import clsx from 'clsx';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { PiSpinner, PiArrowsClockwise } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCustomTranslatorStore } from '@/store/customTranslatorStore';
+import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
+import { useSettingsStore } from '@/store/settingsStore';
+import { getAIService, READEST_CLOUD_AI } from '@/services/dictionaries/providers/contextProvider';
 import { buildCustomTranslator } from '@/services/translators/custom';
+import { isOnDeviceLLMSupported } from '@/services/translators/custom/onDevice';
+import { getOnDeviceLLMStatus } from '@/utils/bridge';
 import { fetchOpenRouterModels } from '@/services/ai/providers/OpenRouterProvider';
 import type { CustomTranslator, CustomTranslatorType } from '@/types/translation';
 import {
@@ -30,6 +35,9 @@ type Draft = Omit<CustomTranslator, 'id' | 'addedAt' | 'updatedAt'>;
 
 interface CustomTranslatorEditorProps {
   translator?: CustomTranslator;
+  /** What a new entry is: an AI service, for every AI feature, or a DeepL translator. */
+  newType?: 'openai-compatible' | 'deepl';
+  parentLabel: string;
   targetLang: string;
   onBack: () => void;
 }
@@ -49,23 +57,39 @@ const Field: React.FC<{ id: string; label: string; children: React.ReactNode }> 
 
 const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
   translator,
+  newType = 'openai-compatible',
+  parentLabel,
   targetLang,
   onBack,
 }) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
   const [draft, setDraft] = useState<Draft>(
-    translator ?? { type: 'openai-compatible', name: '', baseUrl: BASE_URL_PRESETS[0] },
+    translator ?? {
+      type: newType,
+      name: '',
+      baseUrl: newType === 'deepl' ? undefined : BASE_URL_PRESETS[0],
+    },
   );
   const [models, setModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [onDeviceAvailable, setOnDeviceAvailable] = useState(false);
 
-  const isLLM = draft.type === 'openai-compatible';
+  useEffect(() => {
+    if (!isOnDeviceLLMSupported()) return;
+    getOnDeviceLLMStatus()
+      .then(({ available }) => setOnDeviceAvailable(available))
+      .catch(() => {});
+  }, []);
+
+  const isOnDevice = draft.type === 'apple-intelligence';
+  const isOpenAI = draft.type === 'openai-compatible';
+  const isLLM = isOpenAI || isOnDevice;
   const canSave =
     !!draft.name.trim() &&
-    (isLLM ? !!draft.baseUrl?.trim() && !!draft.model?.trim() : !!draft.apiKey);
+    (isOnDevice || (isOpenAI ? !!draft.baseUrl?.trim() && !!draft.model?.trim() : !!draft.apiKey));
 
   const update = (patch: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...patch }));
@@ -98,15 +122,32 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
     }
   };
 
+  /** Without a choice, features ask the reader's own first service: keep them on Readest Cloud's. */
+  const stayOnReadestCloud = () => {
+    useCustomDictionaryStore.getState().setContextTranslatorId(READEST_CLOUD_AI);
+    // The dictionaries' other settings may not be loaded, so set only this one.
+    const { settings, setSettings } = useSettingsStore.getState();
+    const dictionarySettings = {
+      ...settings.dictionarySettings,
+      contextTranslatorId: READEST_CLOUD_AI,
+    };
+    setSettings({ ...settings, dictionarySettings });
+  };
+
   const handleSave = () => {
     const store = useCustomTranslatorStore.getState();
     const cleaned: Draft = {
       ...draft,
       name: draft.name.trim(),
-      baseUrl: isLLM ? draft.baseUrl?.trim() : undefined,
-      model: isLLM ? draft.model?.trim() : undefined,
+      baseUrl: isOpenAI ? draft.baseUrl?.trim() : undefined,
+      apiKey: isOnDevice ? undefined : draft.apiKey,
+      model: isOpenAI ? draft.model?.trim() : undefined,
       temperature: isLLM ? draft.temperature : undefined,
+      thinking: isOpenAI ? draft.thinking : undefined,
     };
+    if (!translator && isLLM && getAIService('dictionary')?.id === READEST_CLOUD_AI) {
+      stayOnReadestCloud();
+    }
     if (translator) store.updateTranslator(translator.id, cleaned);
     else store.addTranslator(cleaned);
     void store.saveCustomTranslators(envConfig);
@@ -126,27 +167,41 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
   return (
     <div className='my-4 w-full space-y-6'>
       <SubPageHeader
-        parentLabel={_('Custom Translators')}
-        currentLabel={translator ? translator.name : _('Add Translator')}
-        description={_(
-          'Use your own API key with an OpenAI-compatible service or DeepL. Requests go directly from this device to the service.',
-        )}
+        parentLabel={parentLabel}
+        currentLabel={
+          translator ? translator.name : isLLM ? _('Add AI Service') : _('Add DeepL Translator')
+        }
+        description={
+          isLLM
+            ? _(
+                'Use your own API key with an OpenAI-compatible service. Requests go directly from this device to the service.',
+              )
+            : _('Use your own DeepL API key. Requests go directly from this device to the service.')
+        }
         onBack={onBack}
       />
 
       <BoxedList>
-        <SettingsRow label={_('Type')}>
-          <SettingsSelect
-            value={draft.type}
-            onChange={(e) => update({ type: e.target.value as CustomTranslatorType })}
-            ariaLabel={_('Type')}
-            disabled={!!translator}
-            options={[
-              { value: 'openai-compatible', label: _('OpenAI Compatible') },
-              { value: 'deepl', label: 'DeepL' },
-            ]}
-          />
-        </SettingsRow>
+        {isLLM && (onDeviceAvailable || isOnDevice) && (
+          <SettingsRow label={_('Type')}>
+            <SettingsSelect
+              value={draft.type}
+              onChange={(e) => {
+                const type = e.target.value as CustomTranslatorType;
+                update({
+                  type,
+                  name: draft.name || (type === 'apple-intelligence' ? 'Apple Intelligence' : ''),
+                });
+              }}
+              ariaLabel={_('Type')}
+              disabled={!!translator}
+              options={[
+                { value: 'openai-compatible', label: _('OpenAI Compatible') },
+                { value: 'apple-intelligence', label: _('Apple Intelligence (On-Device)') },
+              ]}
+            />
+          </SettingsRow>
+        )}
         <Field id='ct-name' label={_('Name')}>
           <input
             id='ct-name'
@@ -154,15 +209,16 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
             className={inputClass}
             value={draft.name}
             onChange={(e) => update({ name: e.target.value })}
-            placeholder={isLLM ? 'DeepSeek' : 'DeepL'}
+            placeholder={isOnDevice ? 'Apple Intelligence' : isLLM ? 'DeepSeek' : 'DeepL'}
           />
         </Field>
-        {isLLM && (
+        {isOpenAI && (
           <Field id='ct-base-url' label={_('Base URL')}>
             <input
               id='ct-base-url'
               type='text'
-              className={inputClass}
+              dir='ltr'
+              className={`${inputClass} rtl:text-right`}
               value={draft.baseUrl ?? ''}
               onChange={(e) => update({ baseUrl: e.target.value })}
               list='custom-translator-base-urls'
@@ -175,18 +231,20 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
             </datalist>
           </Field>
         )}
-        <Field id='ct-api-key' label={_('API Key')}>
-          <input
-            id='ct-api-key'
-            type='password'
-            className={inputClass}
-            value={draft.apiKey ?? ''}
-            onChange={(e) => update({ apiKey: e.target.value || undefined })}
-            placeholder={isLLM ? _('Optional for local servers') : 'xxxxxxxx:fx'}
-            autoComplete='off'
-          />
-        </Field>
-        {isLLM && (
+        {!isOnDevice && (
+          <Field id='ct-api-key' label={_('API Key')}>
+            <input
+              id='ct-api-key'
+              type='password'
+              className={inputClass}
+              value={draft.apiKey ?? ''}
+              onChange={(e) => update({ apiKey: e.target.value || undefined })}
+              placeholder={isLLM ? _('Optional for local servers') : 'xxxxxxxx:fx'}
+              autoComplete='off'
+            />
+          </Field>
+        )}
+        {isOpenAI && (
           <Field id='ct-model' label={_('Model')}>
             <div className='flex w-full gap-2'>
               <input
@@ -237,6 +295,19 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
             />
           </Field>
         )}
+        {isOpenAI && (
+          <SettingsRow label={_('Thinking')}>
+            <SettingsSelect
+              value={draft.thinking ?? 'default'}
+              onChange={(e) => update({ thinking: e.target.value === 'off' ? 'off' : undefined })}
+              ariaLabel={_('Thinking')}
+              options={[
+                { value: 'default', label: _('Default') },
+                { value: 'off', label: _('Off') },
+              ]}
+            />
+          </SettingsRow>
+        )}
         <SettingsSwitchRow
           label={_('Enabled')}
           checked={!draft.disabled}
@@ -247,7 +318,7 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
       <div className='flex flex-col gap-3 px-4'>
         {result && (
           <p className={clsx('break-words text-sm', result.ok ? 'text-success' : 'text-error')}>
-            {result.ok ? `${_('Test translation')}: ${result.text}` : result.text}
+            {result.ok ? `${_('Test translation')}: ${result.text}` : _(result.text)}
           </p>
         )}
         <div className='flex justify-end gap-2'>
@@ -277,7 +348,7 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
             className='text-error w-full py-3 text-start'
             onClick={handleDelete}
           >
-            {_('Delete Translator')}
+            {isLLM ? _('Delete') : _('Delete Translator')}
           </button>
         </BoxedList>
       )}

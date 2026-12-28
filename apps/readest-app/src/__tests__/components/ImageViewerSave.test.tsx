@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 
@@ -149,5 +150,38 @@ describe('ImageViewer save/share button', () => {
       'toast',
       expect.objectContaining({ type: 'error' }),
     );
+  });
+});
+
+describe('ImageViewer pin button', () => {
+  it('is shown only where an image can be pinned', () => {
+    const { queryByLabelText } = render(
+      <ImageViewer src={PNG_DATA_URL} onClose={vi.fn()} gridInsets={gridInsets} />,
+    );
+    expect(queryByLabelText('Pin Image')).toBeNull();
+  });
+
+  it('hands over the image as the page shows it (#9843)', () => {
+    const onPin = vi.fn();
+    const { getByLabelText, container } = render(
+      <ImageViewer
+        src={PNG_DATA_URL}
+        caption='A map'
+        renderStyle={{ filter: 'invert(1)', plate: 'rgb(1, 2, 3)' }}
+        onClose={vi.fn()}
+        onPin={onPin}
+        gridInsets={gridInsets}
+      />,
+    );
+    const img = container.querySelector('img')!;
+    Object.defineProperty(img, 'naturalWidth', { value: 600 });
+    Object.defineProperty(img, 'naturalHeight', { value: 200 });
+
+    fireEvent.click(getByLabelText('Pin Image'));
+
+    expect(onPin).toHaveBeenCalledWith(
+      expect.objectContaining({ src: PNG_DATA_URL, alt: 'A map', ratio: 3 }),
+    );
+    expect(onPin.mock.calls[0]![0].style.filter).toBe('invert(1)');
   });
 });

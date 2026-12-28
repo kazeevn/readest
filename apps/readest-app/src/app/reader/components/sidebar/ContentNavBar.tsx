@@ -7,7 +7,10 @@ import { Insets } from '@/types/misc';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
+import { useBookData } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
+import { footerAtBottom } from '../../utils/footerBand';
+import { getTTSMiniPlayerClearance } from '../../utils/ttsMiniPlayerPosition';
 
 interface ContentNavBarProps {
   bookKey: string;
@@ -50,20 +53,30 @@ const ContentNavBar: React.FC<ContentNavBarProps> = ({
 }) => {
   const { appService } = useEnv();
   const _ = useTranslation();
-  const { getViewSettings } = useReaderStore();
+  const { getViewSettings, getViewState } = useReaderStore();
   const viewSettings = getViewSettings(bookKey);
+  const ttsEnabled = getViewState(bookKey)?.ttsEnabled;
+  const isFixedLayout = useBookData(bookKey)?.isFixedLayout;
   const iconSize16 = useResponsiveSize(16);
   const iconSize20 = useResponsiveSize(20);
 
   const showSection = appService?.isMobile || !viewSettings?.showHeader;
+  // Clear what sits on the bottom edge (#7841): the footer line, or the
+  // minimal Read Aloud card, which already rides above it.
+  const bottomClearance = viewSettings
+    ? Math.max(
+        footerAtBottom(viewSettings, isFixedLayout) ? viewSettings.marginBottomPx : 0,
+        ttsEnabled ? getTTSMiniPlayerClearance(viewSettings, 0) : 0,
+      )
+    : 0;
 
   return (
     <div
-      className='results-nav-bar pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-end'
+      className='results-nav-bar clear-navigation-buttons pointer-events-none absolute inset-0 z-20 in-data-under-toolbar:z-0 flex flex-col items-center justify-end'
       style={{
         top: gridInsets.top,
         right: gridInsets.right,
-        bottom: gridInsets.bottom / 4,
+        bottom: gridInsets.bottom / 4 + bottomClearance,
         left: gridInsets.left,
       }}
     >

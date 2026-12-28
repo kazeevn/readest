@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { TTSMessageEvent } from '@/services/tts/TTSClient';
@@ -121,7 +122,7 @@ describe('BufferedTTSClient with a windowed provider', () => {
         }),
       });
       const client = await start(new CachingProvider(fatal, store));
-      await expect(client.warmSentence(0, 0, 'en', 'Hi.')).rejects.toBeInstanceOf(
+      await expect(client.warmSentence(0, 0, [{ lang: 'en', text: 'Hi.' }])).rejects.toBeInstanceOf(
         types.SpeechSynthesisFatalError,
       );
       const permanent = makeProvider({
@@ -130,7 +131,7 @@ describe('BufferedTTSClient with a windowed provider', () => {
         }),
       });
       const other = await start(new CachingProvider(permanent, store));
-      await expect(other.warmSentence(0, 0, 'en', 'Hi.')).resolves.toBe(false);
+      await expect(other.warmSentence(0, 0, [{ lang: 'en', text: 'Hi.' }])).resolves.toBe(false);
     });
   });
 

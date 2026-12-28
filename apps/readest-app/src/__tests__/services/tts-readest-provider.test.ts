@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
@@ -37,6 +38,10 @@ const req = (text: string, lang = 'en-US'): SpeechSynthesisRequest => ({
 });
 const reqs = (n: number, prefix = 'S') =>
   Array.from({ length: n }, (_, i) => req(`${prefix}${i}.`));
+
+// About 10 s of audio, enough for a window alone, then about 5 s each.
+const lines = (n: number, prefix = 'S') =>
+  Array.from({ length: n }, (_, i) => req(`${prefix}${i}.`.padEnd(i ? 75 : 150, 'a')));
 
 const flush = async (times = 3) => {
   for (let i = 0; i < times; i++) await new Promise((r) => setTimeout(r, 0));
@@ -146,7 +151,7 @@ const installFetch = () => {
   return windows;
 };
 
-const texts = (call: WindowCall) => call.body.segments.map((s) => s.text);
+const texts = (call: WindowCall) => call.body.segments.map((s) => s.text.replace(/\.a+$/, '.'));
 
 let windows: WindowCall[];
 let events: EventTarget;
@@ -207,6 +212,12 @@ describe('voices and init', () => {
     expect(await provider.getAllVoices()).toEqual(VOICES);
     expect(await provider.init()).toBe(true);
     expect(m.fetchWithAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the gender the server gives a voice', async () => {
+    const voices = [{ ...VOICES[0]!, gender: 'female' }];
+    m.fetchWithAuth.mockResolvedValue(Response.json({ voices }));
+    expect(await provider.getAllVoices()).toEqual(voices);
   });
 
   it('lists nothing when the server cannot answer and no voices were saved', async () => {
@@ -276,11 +287,11 @@ describe('voices and init', () => {
 describe('listen windows', () => {
   it('grows windows 1 -> 4 -> 8 and keeps one listen window in flight', async () => {
     const signal = new AbortController().signal;
-    provider.prefetch(reqs(21), 'listen', signal);
+    provider.prefetch(lines(21), 'listen', signal, { background: true });
     await flush();
     expect(windows).toHaveLength(1);
     expect(texts(windows[0]!)).toEqual(['S0.']);
-    provider.prefetch(reqs(21), 'listen', signal); // duplicates are ignored
+    provider.prefetch(lines(21), 'listen', signal, { background: true }); // duplicates are ignored
     await flush();
     expect(windows).toHaveLength(1);
     for (const expected of [4, 8, 8]) {
@@ -289,6 +300,16 @@ describe('listen windows', () => {
       expect(texts(windows.at(-1)!)).toHaveLength(expected);
     }
     expect(windows.map((w) => w.body.lane)).toEqual(['listen', 'listen', 'listen', 'listen']);
+  });
+
+  it('fills even the first window with about 10 s of audio, however short its sentences', async () => {
+    // What a character says is a request of its own, often a word or two.
+    const signal = new AbortController().signal;
+    const parts = ['“Yes,”', 'said the captain of the ship to the men around him, ', '“and'];
+    const dialogue = [...parts.map((text) => req(text)), req(' then.'.padStart(100, 'a'))];
+    provider.prefetch([...dialogue, req('Next.')], 'listen', signal);
+    await flush();
+    expect(texts(windows[0]!)).toEqual(dialogue.map(({ text }) => text));
   });
 
   it('caps a listen window at about 20 s of estimated audio', async () => {
@@ -325,7 +346,7 @@ describe('listen windows', () => {
     // The stream's terminal line waits on the job's final status, seconds
     // after the last audio: the next window must not wait for it.
     const signal = new AbortController().signal;
-    provider.prefetch(reqs(3), 'listen', signal);
+    provider.prefetch(lines(3), 'listen', signal);
     await flush();
     windows[0]!.send({ id: windows[0]!.body.segments[0]!.id, audio: AUDIO_B64, boundaries: B });
     await flush();
@@ -412,7 +433,7 @@ describe('listen windows', () => {
       onDelivered,
     });
     await flush();
-    windows[0]!.completeAll();
+    windows[0]!.send({ id: windows[0]!.body.segments[0]!.id, audio: AUDIO_B64, boundaries: B });
     await flush();
     expect(onDelivered).toHaveBeenCalledWith(req('A.'), expect.objectContaining({ boundaries: B }));
     expect(onDelivered).toHaveBeenCalledTimes(1);
@@ -448,20 +469,21 @@ describe('prefetched sentences', () => {
 describe('cancellation', () => {
   it('a stop/seek withdraws queued sentences, aborts the window, and restarts at size 1', async () => {
     const first = new AbortController();
-    provider.prefetch(reqs(10), 'listen', first.signal);
-    const s0 = provider.synthesize(req('S0.'), first.signal);
+    const ten = lines(10);
+    provider.prefetch(ten, 'listen', first.signal);
+    const s0 = provider.synthesize(ten[0]!, first.signal);
     await flush();
     windows[0]!.completeAll();
     await s0;
     await flush();
     expect(texts(windows[1]!)).toHaveLength(4);
-    const queued = provider.synthesize(req('S9.'), first.signal);
+    const queued = provider.synthesize(ten[9]!, first.signal);
     first.abort();
     await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
     expect(windows[1]!.signal.aborted).toBe(true);
 
     const second = new AbortController();
-    provider.prefetch(reqs(3, 'T'), 'listen', second.signal);
+    provider.prefetch(lines(3, 'T'), 'listen', second.signal);
     await flush();
     expect(texts(windows[2]!)).toEqual(['T0.']);
   });
@@ -471,13 +493,13 @@ describe('cancellation', () => {
     // sentences stay wanted by the background preload, so nothing is withdrawn
     // and the window must not shrink back to one sentence at every paragraph.
     const preload = new AbortController();
-    provider.prefetch(reqs(20, 'P'), 'listen', preload.signal, { background: true });
+    provider.prefetch(lines(20, 'P'), 'listen', preload.signal, { background: true });
     await flush();
     windows[0]!.completeAll();
     await flush();
     expect(texts(windows[1]!)).toHaveLength(4);
     const paragraph = new AbortController();
-    provider.prefetch(reqs(5, 'P').slice(1), 'listen', paragraph.signal);
+    provider.prefetch(lines(5, 'P').slice(1), 'listen', paragraph.signal);
     windows[1]!.completeAll();
     await flush();
     expect(texts(windows[2]!)).toHaveLength(8);
@@ -500,10 +522,10 @@ describe('cancellation', () => {
   });
 
   it('a foreground request preempts a window of background preloads', async () => {
-    provider.prefetch(reqs(2, 'P'), 'listen', new AbortController().signal, { background: true });
+    provider.prefetch(lines(2, 'P'), 'listen', new AbortController().signal, { background: true });
     await flush();
     expect(texts(windows[0]!)).toEqual(['P0.']);
-    const now = provider.synthesize(req('Now.'), new AbortController().signal);
+    const now = provider.synthesize(req('Now.'.padEnd(150, 'a')), new AbortController().signal);
     await flush();
     expect(windows[0]!.signal.aborted).toBe(true);
     expect(texts(windows[1]!)).toEqual(['Now.']);
@@ -606,14 +628,14 @@ describe('errors', () => {
 });
 
 describe('download lane, streamed (no jobs on the server)', () => {
-  it('uses windows of up to 64 sentences', async () => {
-    provider.prefetch(reqs(70), 'download', new AbortController().signal);
+  it('uses windows of up to 16 sentences', async () => {
+    provider.prefetch(reqs(20), 'download', new AbortController().signal);
     await flush();
     expect(windows[0]!.body.lane).toBe('download');
-    expect(texts(windows[0]!)).toHaveLength(64);
+    expect(texts(windows[0]!)).toHaveLength(16);
     windows[0]!.completeAll();
     await flush();
-    expect(texts(windows[1]!)).toHaveLength(6);
+    expect(texts(windows[1]!)).toHaveLength(4);
   });
 
   it('names its app instance on every window, so the server queues devices apart', async () => {
@@ -653,9 +675,9 @@ describe('download jobs', () => {
   });
   const all = () => jobs!;
 
-  it('submits jobs of up to 2000 characters, two at a time', async () => {
-    // 900-character sentences: two fit in a window, a third would not.
-    const long = Array.from({ length: 10 }, (_, i) => req(`${'a'.repeat(898)}${i}.`));
+  it('submits jobs of up to 512 characters, two at a time', async () => {
+    // 220-character sentences: two fit in a window, a third would not.
+    const long = Array.from({ length: 10 }, (_, i) => req(`${'a'.repeat(218)}${i}.`));
     provider.prefetch(long, 'download', new AbortController().signal);
     await flush(6);
     expect(all().map((j) => j.body.segments.length)).toEqual([2, 2]);
@@ -667,10 +689,20 @@ describe('download jobs', () => {
     expect(all().map((j) => j.body.segments.length)).toEqual([2, 2, 2]);
   });
 
-  it('caps a job at the 64 sentences a window may hold', async () => {
-    provider.prefetch(reqs(100), 'download', new AbortController().signal);
+  it('caps a job at the 16 sentences a window may hold', async () => {
+    provider.prefetch(reqs(20), 'download', new AbortController().signal);
     await flush(6);
-    expect(all().map((j) => j.body.segments.length)).toEqual([64, 36]);
+    expect(all().map((j) => j.body.segments.length)).toEqual([16, 4]);
+  });
+
+  it('sends a sentence over the character limit in a job of its own', async () => {
+    const long = req(`${'a'.repeat(600)}.`);
+    provider.prefetch([long, req('Short.')], 'download', new AbortController().signal);
+    await flush(6);
+    expect(all().map((j) => j.body.segments.map((seg) => seg.text))).toEqual([
+      [long.text],
+      ['Short.'],
+    ]);
   });
 
   it('takes over sentences only queued as listening preloads, as download jobs', async () => {
@@ -703,8 +735,8 @@ describe('download jobs', () => {
   });
 
   it('drops sentences the cache filled meanwhile, cancelling a job left with nothing to do', async () => {
-    // 900-character sentences: two per window, two windows sent, three queued.
-    const long = Array.from({ length: 10 }, (_, i) => req(`${'a'.repeat(898)}${i}.`));
+    // 220-character sentences: two per window, two windows sent, three queued.
+    const long = Array.from({ length: 10 }, (_, i) => req(`${'a'.repeat(218)}${i}.`));
     const delivered: string[] = [];
     provider.prefetch(long, 'download', new AbortController().signal, {
       onDelivered: (r) => delivered.push(r.text.slice(-2)),

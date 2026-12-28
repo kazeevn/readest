@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor } from '@testing-library/react';
 
@@ -66,6 +67,19 @@ describe('AppLockScreen biometric gate', () => {
     expect(unlockMock).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /Use/ })).toBeTruthy();
     expect(screen.getByLabelText('PIN code')).toBeTruthy();
+  });
+
+  it('waits to ask until the app is on screen when it started in the background', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    authenticateWithBiometricsMock.mockResolvedValue(true);
+    render(<AppLockScreen />);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(authenticateWithBiometricsMock).not.toHaveBeenCalled();
+
+    visibility.mockRestore();
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(unlockMock).toHaveBeenCalledTimes(1));
+    expect(authenticateWithBiometricsMock).toHaveBeenCalledTimes(1);
   });
 
   it('never calls biometric when unsupported (desktop/web)', async () => {

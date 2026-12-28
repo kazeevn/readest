@@ -1,10 +1,12 @@
 import { execSync, type StdioOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { copyAppleGen } from './worktree-apple-gen';
+import { mergeMainIntoPr } from './worktree-merge-main';
+import { shareCargoTargets } from './worktree-share-target';
 
 // Submodules skipped during worktree setup (shared via symlinks or pre-built)
 const SKIPPED_SUBMODULES = [
-  'apps/readest-app/.claude/skills/gstack', // shared via .claude symlink
   'packages/simplecc-wasm', // committed dist/web is copied in below
 ];
 
@@ -25,8 +27,9 @@ execSync('git fetch origin', { stdio: gitStdio, cwd: repoRoot });
 
 let localBranch: string;
 let worktreePath: string;
+const isPr = /^\d+$/.test(arg);
 
-if (/^\d+$/.test(arg)) {
+if (isPr) {
   // PR number -- fetch and set up remote tracking so `git push` works (even for forks)
   localBranch = `pr-${arg}`;
   worktreePath = path.join(path.dirname(repoRoot), `readest-${localBranch}`);
@@ -91,21 +94,7 @@ if (/^\d+$/.test(arg)) {
   if (fs.existsSync(worktreePath)) {
     console.error(`Worktree path already exists: ${worktreePath}`);
     console.error('Removing existing worktree...');
-    // Deinit only submodules we manage — skipped ones were never initialized
-    const initedSubs = execSync(
-      'git config --file .gitmodules --get-regexp "submodule\\..*\\.path"',
-      { encoding: 'utf8', cwd: worktreePath },
-    )
-      .trim()
-      .split('\n')
-      .map((line) => line.split(/\s+/)[1]!)
-      .filter((p) => !SKIPPED_SUBMODULES.includes(p));
-    for (const sub of initedSubs) {
-      execSync(`git -C "${worktreePath}" submodule deinit --force -- "${sub}"`, {
-        stdio: gitStdio,
-        cwd: repoRoot,
-      });
-    }
+    // No `git submodule deinit` first, see worktree-rm.ts
     execSync(`git worktree remove --force "${worktreePath}"`, { stdio: gitStdio, cwd: repoRoot });
   }
 
@@ -130,9 +119,24 @@ if (/^\d+$/.test(arg)) {
   }
 }
 
-// Rebase onto origin/main so the worktree starts from the latest upstream
-console.error('\n--- Rebasing onto origin/main ---');
-execSync('git rebase origin/main', { stdio: gitStdio, cwd: worktreePath });
+if (isPr) {
+  // Merge, never rebase, a PR: its commits stay as pushed, so `git push` is a
+  // fast-forward, and the worktree is the PR merged onto current main, the
+  // tree that will land. A rebased checkout hid conflicts with main until
+  // after a push (#7502).
+  console.error('\n--- Merging origin/main into the PR ---');
+  // On a conflict, finish setup on the PR head so it can be resolved in place.
+  if (!mergeMainIntoPr(worktreePath, gitStdio)) {
+    console.error(
+      '\n*** This PR conflicts with origin/main. Setup continues on the PR head; ' +
+        'run `git merge origin/main` in the worktree and resolve before pushing. ***',
+    );
+  }
+} else {
+  // Rebase onto origin/main so the worktree starts from the latest upstream
+  console.error('\n--- Rebasing onto origin/main ---');
+  execSync('git rebase origin/main', { stdio: gitStdio, cwd: worktreePath });
+}
 
 // Repoint submodule URLs to local .git/modules/ clones to avoid remote fetches.
 // Submodules without a local cache fall back to the remote URL.
@@ -215,13 +219,9 @@ if (envFiles.length > 0) {
   }
 }
 
-// Symlink target so the worktree shares the Rust build cache
-const srcTarget = path.join(repoRoot, 'target');
-const dstTarget = path.join(worktreePath, 'target');
-if (fs.existsSync(srcTarget) && !fs.existsSync(dstTarget)) {
-  console.error('\n--- Symlinking src-tauri/target ---');
-  fs.symlinkSync(srcTarget, dstTarget, 'junction');
-}
+// Symlink the cargo target dirs so the worktree shares the Rust build cache
+console.error('\n--- Symlinking cargo target dirs ---');
+shareCargoTargets(worktreePath);
 
 // Initialize Tauri Android gen directory (needs platform-specific paths regenerated)
 const genDir = path.join(dstAppDir, 'src-tauri', 'gen');
@@ -240,35 +240,10 @@ if (fs.existsSync(androidGenDir)) {
   });
 }
 
-// Copy Tauri iOS gen from the bare repo, skipping rebuildable artifacts so
-// the worktree owns its own Xcode project. `project.yml` and the Xcode build
-// script walk up to `../../src` / `../../Cargo.toml`, which now resolve to
-// the worktree's Rust source instead of the bare repo's — so `pnpm tauri ios
-// dev` from a worktree actually builds the worktree's code. Symlinking
-// silently routed every iOS build through the bare repo, even when running
-// `pnpm tauri ios dev` from a worktree path.
-//
-// Skipped: `build/` (~300 MB of Xcode derived output), `Externals/<arch>/
-// {debug,release}/` (Rust static libs — rebuilt against the worktree's
-// src-tauri), per-user Xcode state, and `Pods/` (defensive; Readest's iOS
-// uses SPM, not Cocoapods).
-const appleGenDir = path.join(genDir, 'apple');
 const srcAppleGen = path.join(srcAppDir, 'src-tauri', 'gen', 'apple');
-if (fs.existsSync(srcAppleGen) && !fs.existsSync(appleGenDir)) {
+if (fs.existsSync(srcAppleGen)) {
   console.error('\n--- Copying Tauri iOS gen ---');
-  fs.cpSync(srcAppleGen, appleGenDir, {
-    recursive: true,
-    dereference: false,
-    filter: (src) => {
-      const rel = path.relative(srcAppleGen, src);
-      if (rel === 'build' || rel.startsWith('build/')) return false;
-      if (/^Externals\/[^/]+\/(debug|release)(\/|$)/.test(rel)) return false;
-      if (rel.endsWith('/xcuserdata') || rel.includes('/xcuserdata/')) return false;
-      if (rel.endsWith('.xcuserstate')) return false;
-      if (rel === 'Pods' || rel.startsWith('Pods/')) return false;
-      return true;
-    },
-  });
+  copyAppleGen(srcAppleGen, path.join(genDir, 'apple'));
 }
 
 // Symlink the remaining shared gen dirs (schemas are generated at build time

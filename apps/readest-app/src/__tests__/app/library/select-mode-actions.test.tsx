@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 
@@ -151,5 +152,56 @@ describe('SelectModeActions download', () => {
       'Delete',
       'Cancel',
     ]);
+  });
+});
+
+describe('SelectModeActions pack', () => {
+  it('calls onPack when the pack action is clicked', () => {
+    const onPack = vi.fn();
+    render(<SelectModeActions {...baseProps} onPack={onPack} />);
+
+    fireEvent.click(getAction('Pack'));
+
+    expect(onPack).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables the pack action when no books are selected', () => {
+    const onPack = vi.fn();
+    render(<SelectModeActions {...baseProps} selectedBooks={[]} onPack={onPack} />);
+
+    expect(getAction('Pack').className).toContain('btn-disabled');
+  });
+});
+
+describe('SelectModeActions audio download', () => {
+  it('offers an Audio action that opens the library audio downloads', () => {
+    const onOfflineAudio = vi.fn();
+    render(
+      <SelectModeActions {...baseProps} onHeightChange={noop} onOfflineAudio={onOfflineAudio} />,
+    );
+    fireEvent.click(getAction('Audio'));
+    expect(onOfflineAudio).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SelectModeActions merge', () => {
+  it('merges the selection when the merge action is clicked', () => {
+    const onMerge = vi.fn();
+    render(<SelectModeActions {...baseProps} onMerge={onMerge} canMerge />);
+
+    fireEvent.click(getAction('Merge'));
+
+    expect(onMerge).toHaveBeenCalledTimes(1);
+  });
+
+  it('grays out the merge action when the selection cannot be merged', () => {
+    const onMerge = vi.fn();
+    render(<SelectModeActions {...baseProps} onMerge={onMerge} />);
+
+    fireEvent.click(getAction('Merge'));
+
+    expect(getAction('Merge').className).toContain('btn-disabled');
+    expect(getAction('Merge').disabled).toBe(true);
+    expect(onMerge).not.toHaveBeenCalled();
   });
 });

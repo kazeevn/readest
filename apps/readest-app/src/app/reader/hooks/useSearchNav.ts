@@ -1,31 +1,34 @@
 import { useCallback, useMemo } from 'react';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useReaderStore } from '@/store/readerStore';
-import { useBookProgress } from '@/store/readerProgressStore';
+import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookProgressValue } from '@/store/readerProgressStore';
 import { createCfiLocationMatcher } from '@/utils/cfi';
 import { flattenSearchResults } from '../components/sidebar/SearchResultsNav';
 
 export function useSearchNav(bookKey: string) {
   const getView = useReaderStore((s) => s.getView);
-  const { setSideBarVisible, setSearchBarVisible } = useSidebarStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
+  const { setSideBarVisible, setSideBarBookKey, setSearchBarVisible } = useSidebarStore();
   const { getSearchNavState, setSearchResultIndex, clearSearch } = useSidebarStore();
 
   const searchNavState = getSearchNavState(bookKey);
   const { searchTerm, searchResults, searchResultIndex, searchProgress } = searchNavState;
-
-  // Reactive: search nav re-derives current-page boundaries when the user
-  // turns the page. Subscribes to readerProgressStore only.
-  const progress = useBookProgress(bookKey);
-
-  const currentLocation = useMemo(() => {
-    return progress?.location;
-  }, [progress]);
 
   // Flatten search results for navigation
   const flattenedResults = useMemo(() => {
     if (!searchResults) return [];
     return flattenSearchResults(searchResults);
   }, [searchResults]);
+
+  // Reactive: search nav re-derives current-page boundaries when the user
+  // turns the page, while there are results: without any, a turn re-renders
+  // nothing here.
+  const currentLocation = useBookProgressValue(
+    flattenedResults.length ? bookKey : null,
+    (p) => p.location,
+  );
 
   const totalResults = flattenedResults.length;
   const hasSearchResults = searchResults && totalResults > 0;
@@ -71,15 +74,22 @@ export function useSearchNav(bookKey: string) {
       const result = flattenedResults[index];
       if (result) {
         setSearchResultIndex(bookKey, index);
-        getView(bookKey)?.goTo(result.cfi);
+        getView(bookKey)?.goTo(result.cfi, { focus: true, step: 'search' });
       }
     },
     [bookKey, flattenedResults, setSearchResultIndex, getView],
   );
 
   const handleShowResults = useCallback(() => {
+    const viewSettings = getConfig(bookKey)?.viewSettings;
+    // The annotations tab has a search of its own, which would show instead.
+    if (viewSettings?.sideBarTab === 'annotations') {
+      setConfig(bookKey, { viewSettings: { ...viewSettings, sideBarTab: 'toc' } });
+    }
+    setSideBarBookKey(bookKey);
+    setSearchBarVisible(true);
     setSideBarVisible(true);
-  }, [setSideBarVisible]);
+  }, [bookKey, getConfig, setConfig, setSideBarBookKey, setSearchBarVisible, setSideBarVisible]);
 
   const handleCloseSearch = useCallback(() => {
     clearSearch(bookKey);

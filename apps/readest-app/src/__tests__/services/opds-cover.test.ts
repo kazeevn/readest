@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Book } from '@/types/book';
 import type { AppService } from '@/types/system';
@@ -115,6 +116,23 @@ describe('applyOPDSCover', () => {
     expect(book.coverImageUrl).toBe('asset://books/h1/cover.png');
   });
 
+  it('keeps the extracted cover when the download is cut off', async () => {
+    const { signal } = new AbortController();
+    vi.mocked(downloadFile).mockRejectedValueOnce(new Error('Download cancelled'));
+    const appService = createMockAppService();
+
+    const applied = await applyOPDSCover({
+      appService,
+      book: createBook(),
+      coverUrl: 'https://cwa.example.com/cover/1',
+      signal,
+    });
+
+    expect(downloadFile).toHaveBeenCalledWith(expect.objectContaining({ signal }));
+    expect(applied).toBe(false);
+    expect(appService.writeFile).not.toHaveBeenCalled();
+  });
+
   it('removes the temporary download once the cover is stored', async () => {
     const appService = createMockAppService();
     await applyOPDSCover({
@@ -144,6 +162,26 @@ describe('applyOPDSCover', () => {
           Authorization: 'Basic dXNlcjpwYXNz',
           'X-Token': 'secret',
         }),
+      }),
+    );
+  });
+
+  it('sends the credential to the web proxy as a header, not in the proxied URL', async () => {
+    vi.mocked(needsProxy).mockReturnValue(true);
+    vi.mocked(probeAuth).mockResolvedValue('Basic dXNlcjpwYXNz');
+
+    await applyOPDSCover({
+      appService: createMockAppService(),
+      book: createBook(),
+      coverUrl: 'https://cwa.example.com/cover/1',
+      username: 'user',
+      password: 'pass',
+    });
+
+    expect(vi.mocked(getProxiedURL).mock.calls.flat()).not.toContain('Basic dXNlcjpwYXNz');
+    expect(downloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Basic dXNlcjpwYXNz' }),
       }),
     );
   });

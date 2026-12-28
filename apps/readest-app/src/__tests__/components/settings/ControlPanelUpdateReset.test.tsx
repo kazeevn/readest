@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { SystemSettings } from '@/types/settings';
@@ -54,7 +55,11 @@ vi.mock('@/store/bookDataStore', () => ({
 vi.mock('@/hooks/useEinkMode', () => ({
   useEinkMode: () => ({ applyEinkMode: vi.fn() }),
 }));
-vi.mock('@/services/environment', () => ({ isTauriAppPlatform: () => false }));
+const platform = vi.hoisted(() => ({ tauri: false }));
+vi.mock('@/services/environment', () => ({
+  isTauriAppPlatform: () => platform.tauri,
+  getInitializedAppService: () => null,
+}));
 vi.mock('@/utils/share', () => ({ canShareText: () => true }));
 vi.mock('@/utils/telemetry', () => ({ optInTelemetry: vi.fn(), optOutTelemetry: vi.fn() }));
 vi.mock('@/components/settings/PageTurnerSettings', () => ({ default: () => null }));
@@ -62,13 +67,14 @@ vi.mock('@/utils/style', () => ({ getStyles: () => '' }));
 vi.mock('@/app/reader/hooks/useCapturedTurn', () => ({ applyPageTurnAttributes: vi.fn() }));
 
 const autoCheckSwitch = () =>
-  screen.getByRole<HTMLInputElement>('checkbox', { name: /^Check Updates on Start/ });
+  screen.getByLabelText<HTMLInputElement>(/^Check Updates on Start/, { selector: 'input' });
 const nightlySwitch = () =>
-  screen.getByRole<HTMLInputElement>('checkbox', { name: /^Nightly Builds/ });
+  screen.getByLabelText<HTMLInputElement>(/^Nightly Builds/, { selector: 'input' });
 const savedSettings = (): SystemSettings => JSON.parse(localStorage.getItem(storageKey)!);
 
 beforeEach(() => {
   appService.hasUpdater = true;
+  platform.tauri = false;
   useSettingsStore.setState({
     settings: {
       ...DEFAULT_SYSTEM_SETTINGS,
@@ -139,7 +145,7 @@ describe('Behavior update settings reset', () => {
     appService.hasUpdater = false;
     const registerReset = vi.fn<(reset: () => void) => void>();
     render(<ControlPanel bookKey='' onRegisterReset={registerReset} />);
-    expect(screen.queryByRole('checkbox', { name: /^Nightly Builds/ })).toBeNull();
+    expect(screen.queryByLabelText(/^Nightly Builds/, { selector: 'input' })).toBeNull();
 
     await act(async () => registerReset.mock.calls[0]![0]());
 
@@ -161,7 +167,7 @@ describe('Behavior animation reset', () => {
     const registerReset = vi.fn<(reset: () => void) => void>();
     render(<ControlPanel bookKey='' onRegisterReset={registerReset} />);
     const styleSelect = () =>
-      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Animation Style' });
+      screen.getByLabelText<HTMLSelectElement>('Animation Style', { selector: 'select' });
     expect(styleSelect().value).toBe(style);
 
     await act(async () => registerReset.mock.calls[0]![0]());
@@ -171,5 +177,35 @@ describe('Behavior animation reset', () => {
       animated: false,
       pageTurnStyle: 'push',
     });
+  });
+});
+
+describe('Animation style options', () => {
+  const useStyle = (style: 'curl' | 'flip') =>
+    useSettingsStore.setState({
+      settings: {
+        ...useSettingsStore.getState().settings,
+        globalViewSettings: { ...defaultViewSettings, animated: true, pageTurnStyle: style },
+      },
+    });
+  const styleSelect = () =>
+    screen.getByLabelText<HTMLSelectElement>('Animation Style', { selector: 'select' });
+  const styleValues = () => Array.from(styleSelect().options, (option) => option.value);
+
+  it('offers Page Flip in the apps', () => {
+    platform.tauri = true;
+    useStyle('flip');
+    render(<ControlPanel bookKey='' onRegisterReset={() => {}} />);
+    expect(styleValues()).toEqual(['push', 'slide', 'curl', 'flip']);
+    expect(styleSelect().value).toBe('flip');
+  });
+
+  // Another device can sync Page Flip here; it turns as Page Curl, so the
+  // select shows that rather than Push.
+  it('shows a synced Page Flip as Page Curl on the web', () => {
+    useStyle('flip');
+    render(<ControlPanel bookKey='' onRegisterReset={() => {}} />);
+    expect(styleValues()).toEqual(['push', 'slide', 'curl']);
+    expect(styleSelect().value).toBe('curl');
   });
 });

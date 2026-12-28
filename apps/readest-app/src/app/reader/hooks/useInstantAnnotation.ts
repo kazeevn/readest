@@ -1,6 +1,7 @@
 import { useCallback, useRef } from 'react';
 import { BookNote } from '@/types/book';
-import { Point, TextSelection, getWordRangeFromPoint, snapRangeToWords } from '@/utils/sel';
+import { Point, TextSelection, getWordRangeFromPoint, snapDragToWords } from '@/utils/sel';
+import { getPdfCaretPosition, getPdfCfiRange, type PdfDrag } from '@/utils/pdfText';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -25,8 +26,10 @@ export const useInstantAnnotation = ({
   setExternalDragPoint,
 }: UseInstantAnnotationProps) => {
   const { envConfig } = useEnv();
-  const { settings } = useSettingsStore();
-  const { getConfig, getBookData, saveConfig, updateBooknotes } = useBookDataStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const getBookData = useBookDataStore((s) => s.getBookData);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
+  const updateBooknotes = useBookDataStore((s) => s.updateBooknotes);
   const { getView, getViewsById, getViewSettings, getProgress } = useReaderStore();
 
   const startPointRef = useRef<Point | null>(null);
@@ -82,7 +85,9 @@ export const useInstantAnnotation = ({
     setExternalDragPoint(null);
   }, [clearPreviewAnnotation, setEditingAnnotation, setSelection, setExternalDragPoint]);
 
-  const findPositionAtPoint = useCallback((doc: Document, x: number, y: number) => {
+  const findPositionAtPoint = useCallback((doc: Document, x: number, y: number, drag?: PdfDrag) => {
+    const pdfCaret = getPdfCaretPosition(doc, x, y, drag);
+    if (pdfCaret) return pdfCaret;
     if (doc.caretPositionFromPoint) {
       const pos = doc.caretPositionFromPoint(x, y);
       if (pos) return { node: pos.offsetNode, offset: pos.offset };
@@ -149,17 +154,15 @@ export const useInstantAnnotation = ({
         // text's container (a PDF text layer past its last line) flipped the
         // range.
         newRange.setStart(startPos.node, startPos.offset);
-        if (newRange.comparePoint(endPos.node, endPos.offset) < 0) {
-          newRange.setStart(endPos.node, endPos.offset);
-        } else {
-          newRange.setEnd(endPos.node, endPos.offset);
-        }
+        const forward = newRange.comparePoint(endPos.node, endPos.offset) >= 0;
+        if (forward) newRange.setEnd(endPos.node, endPos.offset);
+        else newRange.setStart(endPos.node, endPos.offset);
 
         if (newRange.collapsed) {
           return null;
         }
 
-        snapRangeToWords(newRange);
+        snapDragToWords(newRange, forward);
         return newRange;
       } catch (e) {
         console.warn('Failed to create range:', e);
@@ -192,12 +195,12 @@ export const useInstantAnnotation = ({
       ) {
         return null;
       }
-      const endPos = findPositionAtPoint(doc, endPoint.x, endPoint.y);
       const startPos =
         startPosRef.current ??
         (startPointRef.current
           ? findPositionAtPoint(doc, startPointRef.current.x, startPointRef.current.y)
           : null);
+      const endPos = findPositionAtPoint(doc, endPoint.x, endPoint.y, startPos ?? undefined);
       // Both ends must lie in this page's content: a page hidden by a turn
       // resolves any point to its document node, and a turn re-renders a PDF
       // page's text layer, detaching the start; neither can extend the range.
@@ -208,9 +211,14 @@ export const useInstantAnnotation = ({
     [bookKey, getBookData, findPositionAtPoint, rangeFromPositions],
   );
 
+  // Read settings from the store when used: these callbacks are memoized for
+  // as long as the book is open, and most settings edits (highlight opacity or
+  // colors in the Theme panel, any global view setting) store a new settings
+  // object (#7842).
   const createAnnotation = useCallback((cfi: string, text?: string) => {
-    const style = settings.globalReadSettings.highlightStyle;
-    const color = settings.globalReadSettings.highlightStyles[style];
+    const { globalReadSettings } = useSettingsStore.getState().settings;
+    const style = globalReadSettings.highlightStyle;
+    const color = globalReadSettings.highlightStyles[style];
     const annotation: BookNote = {
       id: annotationIdRef.current,
       type: 'annotation',
@@ -255,7 +263,7 @@ export const useInstantAnnotation = ({
 
       const updatedConfig = updateBooknotes(bookKey, annotations);
       if (updatedConfig) {
-        saveConfig(envConfig, bookKey, updatedConfig, settings);
+        saveConfig(envConfig, bookKey, updatedConfig, useSettingsStore.getState().settings);
       }
       return stored;
     },
@@ -269,7 +277,8 @@ export const useInstantAnnotation = ({
     (doc: Document, index: number, newRange: Range, dragPoint: Point): boolean => {
       const view = getView(bookKey);
       if (!view) return false;
-      const cfi = view.getCFI(index, newRange);
+      const covered = getPdfCfiRange(newRange);
+      const cfi = view.getCFI(index, covered);
       if (!cfi) return false;
 
       clearPreviewAnnotation();
@@ -277,7 +286,7 @@ export const useInstantAnnotation = ({
       const views = getViewsById(bookKey.split('-')[0]!);
       views.forEach((v) => v?.addAnnotation(annotation));
       previewAnnotationRef.current = annotation;
-      previewRangeRef.current = { range: newRange, cfi, contents: newRange.cloneContents() };
+      previewRangeRef.current = { range: newRange, cfi, contents: covered.cloneContents() };
 
       const progress = getProgress(bookKey);
       setEditingAnnotation(annotation);
@@ -332,12 +341,13 @@ export const useInstantAnnotation = ({
       if (!isInstantAnnotationEnabled()) return;
       const start = startPointRef.current;
       if (!start) return;
-      const wordRange = getWordRangeFromPoint(doc, start.x, start.y);
+      const lang = getBookData(bookKey)?.book?.primaryLanguage;
+      const wordRange = getWordRangeFromPoint(doc, start.x, start.y, lang);
       if (!wordRange) return;
       engageRangeRef.current = wordRange;
       drawPreview(doc, index, wordRange, start);
     },
-    [isInstantAnnotationEnabled, drawPreview],
+    [bookKey, getBookData, isInstantAnnotationEnabled, drawPreview],
   );
 
   const handleInstantAnnotationPointerMove = useCallback(
@@ -485,7 +495,7 @@ export const useInstantAnnotation = ({
       }
 
       const text = await getAnnotationText(newRange);
-      const cfi = previewed?.cfi ?? view.getCFI(index, newRange);
+      const cfi = previewed?.cfi ?? view.getCFI(index, getPdfCfiRange(newRange));
 
       if (!text || !cfi || text.trim().length === 0) {
         clearInstantAnnotationState();

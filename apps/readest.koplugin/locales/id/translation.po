@@ -41,11 +41,14 @@ msgstr "%1 dari %2 terunduh (%3 dilewati)."
 msgid "Downloaded %1 of %2."
 msgstr "%1 dari %2 terunduh."
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "Atur folder Home di Pengelola Berkas terlebih dahulu untuk mengaktifkan unduhan."
-
 msgid "No books to download."
 msgstr "Tidak ada buku untuk diunduh."
+
+msgid "Pick a folder for downloaded books"
+msgstr "Pilih folder untuk buku unduhan"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "Atur folder Home di Pengelola Berkas terlebih dahulu untuk mengaktifkan unduhan."
 
 msgid "Library view"
 msgstr "Tampilan Pustaka"
@@ -95,6 +98,15 @@ msgstr "Menurun"
 msgid "Ascending"
 msgstr "Naik"
 
+msgid "Download to"
+msgstr "Unduh ke"
+
+msgid "Download folder"
+msgstr "Folder unduhan"
+
+msgid "Ask each time"
+msgstr "Tanya setiap kali"
+
 msgid "Actions"
 msgstr "Tindakan"
 
@@ -112,9 +124,6 @@ msgstr "Pindai ulang pustaka"
 
 msgid "Download folder…"
 msgstr "Folder unduhan…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "Pilih folder untuk buku unduhan"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "Masuk ke Readest untuk membuka Pustaka"
@@ -184,6 +193,12 @@ msgstr "Hapus buku ini dari cloud dan perangkat?"
 
 msgid "Remove"
 msgstr "Hapus"
+
+msgid "Remove from Library, Keep File"
+msgstr "Hapus dari perpustakaan, simpan file"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "Hapus buku ini dari perpustakaan dan cloud? File tetap ada di perangkat ini."
 
 msgid "Remove from Cloud Only"
 msgstr "Hapus dari Cloud Saja"
@@ -287,14 +302,14 @@ msgstr "Tidak ada buku terbuka"
 msgid "Uploaded to Readest:"
 msgstr "Diunggah ke Readest:"
 
+msgid "Auto sync"
+msgstr "Sinkronisasi otomatis"
+
 msgid "Log in Readest Account"
 msgstr "Masuk ke akun Readest"
 
 msgid "Log out as %1"
 msgstr "Keluar sebagai %1"
-
-msgid "Auto sync"
-msgstr "Sinkronisasi otomatis"
 
 msgid "Readest library"
 msgstr "Pustaka Readest"
@@ -349,6 +364,9 @@ msgstr "Sidik jari buku"
 
 msgid "Identifiers"
 msgstr "Pengenal"
+
+msgid "File Name"
+msgstr "Nama File"
 
 msgid "Last Synced"
 msgstr "Sinkronisasi terakhir"
@@ -524,17 +542,26 @@ msgstr "Masuk"
 msgid "Please enter both email and password"
 msgstr "Masukkan email dan kata sandi"
 
+msgid "Sign in with a code"
+msgstr "Masuk dengan kode"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "Konfigurasikan URL Supabase dan kunci API terlebih dahulu"
 
 msgid "Logging in..."
 msgstr "Sedang masuk…"
 
+msgid "Login failed: %1"
+msgstr "Gagal masuk: %1"
+
 msgid "Successfully logged in to Readest"
 msgstr "Berhasil masuk ke Readest"
 
-msgid "Login failed: %1"
-msgstr "Gagal masuk: %1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "Pindai kode QR dengan ponsel yang sudah masuk ke Readest, atau buka %1 dan masukkan kode ini:\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "Kode telah kedaluwarsa. Silakan coba lagi."
 
 msgid "Logged out from Readest"
 msgstr "Keluar dari Readest"

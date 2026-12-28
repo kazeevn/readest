@@ -1,5 +1,12 @@
+// @vitest-environment happy-dom
 import { describe, it, expect } from 'vitest';
-import { parseSSMLMarks, parseSSMLLang, truncateSSMLAfterMark } from '@/utils/ssml';
+import {
+  genSSML,
+  genSSMLRaw,
+  parseSSMLMarks,
+  parseSSMLLang,
+  truncateSSMLAfterMark,
+} from '@/utils/ssml';
 
 // SSML with xml:lang on speak element (typical output from TTS with lang)
 const ssmlWithLang = (lang: string, body: string) =>
@@ -50,6 +57,14 @@ describe('parseSSMLLang', () => {
     expect(parseSSMLLang(ssml, 'en')).toBe('en-GB');
   });
 
+  // Read Aloud has voices for `zh-CN`, not `zho-CN`: a three-letter tag with a
+  // region is usable only once its base is converted.
+  it('should convert the base of a regional ISO 639-2 tag to ISO 639-1', () => {
+    expect(parseSSMLLang(ssmlWithLang('zho-CN', '<mark name="0"/>你好'), 'zh')).toBe('zh-CN');
+    expect(parseSSMLLang(ssmlWithLang('chi-CN', '<mark name="0"/>你好'), 'zh')).toBe('zh-CN');
+    expect(parseSSMLLang(ssmlWithLang('fra-CA', '<mark name="0"/>Bonjour'), 'fr')).toBe('fr-CA');
+  });
+
   it('should keep document lang when it matches primaryLang', () => {
     const ssml = ssmlWithLang('fr', '<mark name="0"/>Bonjour');
     expect(parseSSMLLang(ssml, 'fr')).toBe('fr');
@@ -73,6 +88,89 @@ describe('parseSSMLLang', () => {
   it('should infer Korean from script when no lang', () => {
     const ssml = ssmlNoLang('<mark name="0"/>안녕하세요');
     expect(parseSSMLLang(ssml)).toBe('ko');
+  });
+
+  // The words in the SSML's own tags are not the text's.
+  it('should infer Chinese for a short heading despite the Latin in its tags', () => {
+    expect(parseSSMLLang(ssmlWithLang('en', '<mark name="0"/>第一章'))).toBe('zh');
+  });
+});
+
+describe('a stray ideograph in an English paragraph', () => {
+  const ssml = ssmlWithLang(
+    'en',
+    '<mark name="0"/>“What…?” <mark name="1"/>She unfolded it gingerly as Ranni looked on, ' +
+      'clearly trying 一 and failing 一 to stifle a smile. <mark name="2"/>Fíli laughed.',
+  );
+
+  it('should keep the paragraph in English', () => {
+    expect(parseSSMLLang(ssml, 'en')).toBe('en');
+  });
+
+  it('should read every sentence with the English voice', () => {
+    const { marks } = parseSSMLMarks(ssml, 'en');
+    expect(marks.map((mark) => mark.language)).toEqual(['en', 'en', 'en']);
+  });
+
+  // A tag splits a sentence into fragments; one holding only the ideograph
+  // must not take a voice of its own.
+  it('should keep a fragment holding only the ideograph in English', () => {
+    const { marks } = parseSSMLMarks(
+      ssmlWithLang('en', '<mark name="0"/>He paused<break/>一<break/>and went on.'),
+      'en',
+    );
+    expect(marks.map((mark) => mark.language)).toEqual(['en', 'en', 'en']);
+  });
+
+  it('should keep a word split by an inline tag whole', () => {
+    const ssml = ssmlWithLang('en', '<mark name="0"/>你好 i<emphasis>Phone</emphasis>');
+    expect(parseSSMLLang(ssml)).toBe('zh');
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['zh', 'zh']);
+  });
+
+  // Each fragment's leading space is trimmed for speech; the words it
+  // separated must still count apart.
+  it('should keep the words apart that a tag and a space separate', () => {
+    const ssml = ssmlWithLang('en', '<mark name="0"/>One<break/> two<break/> three 一二.');
+    expect(parseSSMLLang(ssml)).toBe('en');
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['en', 'en', 'en']);
+  });
+
+  it('should keep the words apart that a space alone between two tags separates', () => {
+    const ssml = ssmlWithLang('en', '<mark name="0"/>One<break/> <break/>two 一二.');
+    expect(parseSSMLLang(ssml)).toBe('en');
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['en', 'en']);
+  });
+
+  it('should infer an explicit language scope apart from the text around it', () => {
+    const ssml = ssmlWithLang(
+      'en',
+      '<mark name="0"/><lang xml:lang="en">Hello </lang>你好<mark name="1"/>one two three four.',
+    );
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['en', 'zh', 'en']);
+  });
+
+  // XMLSerializer writes &, < and > in text as &amp;, &lt; and &gt;.
+  it('should not count an escaped symbol as an English word', () => {
+    const ssml = ssmlWithLang('en', '<mark name="0"/>&lt;中文&gt;');
+    expect(parseSSMLLang(ssml)).toBe('zh');
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['zh']);
+  });
+
+  it('should count a space after a language scope with the text it separates', () => {
+    const ssml = ssmlWithLang(
+      'en',
+      '<mark name="0"/>One<lang xml:lang="fr"> (bonjour)</lang> <emphasis>two 一二.</emphasis>',
+    );
+    expect(parseSSMLMarks(ssml).marks.map((mark) => mark.language)).toEqual(['en', 'fr', 'en']);
+  });
+
+  it('should keep an explicit language inside the sentence', () => {
+    const { marks } = parseSSMLMarks(
+      ssmlWithLang('en', '<mark name="0"/>She said <lang xml:lang="fr">bonjour</lang> and left.'),
+      'en',
+    );
+    expect(marks.map((mark) => mark.language)).toEqual(['en', 'fr', 'en']);
   });
 });
 
@@ -205,6 +303,54 @@ describe('parseSSMLMarks', () => {
       expect(plainText).toContain('Important');
       expect(plainText).toContain('text');
     });
+  });
+
+  // XMLSerializer writes &, < and > in text as &amp;, &lt; and &gt;. A voice
+  // reads the text the book shows, not `amp`, `lt` and `gt`.
+  describe('escaped symbols', () => {
+    it('should give the voices the text as the book shows it', () => {
+      const ssml = ssmlWithLang(
+        'en',
+        '<mark name="0"/>Tom &amp; Jerry ran to the &lt;old&gt; camp. <mark name="1"/>Two.',
+      );
+      const { plainText, marks } = parseSSMLMarks(ssml);
+
+      expect(marks.map((m) => m.text)).toEqual(['Tom & Jerry ran to the <old> camp. ', 'Two.']);
+      expect(plainText).toBe('Tom & Jerry ran to the <old> camp. Two.');
+      expect(marks[1]!.offset).toBe(35);
+    });
+
+    it('should unescape once, keeping an entity the book itself shows', () => {
+      // The book shows `&lt;p&gt;`, which XMLSerializer writes `&amp;lt;p&amp;gt;`.
+      const ssml = ssmlWithLang('en', '<mark name="0"/>Write &amp;lt;p&amp;gt; here.');
+      expect(parseSSMLMarks(ssml).marks[0]!.text).toBe('Write &lt;p&gt; here.');
+    });
+
+    it('should not read a symbol alone as a sentence', () => {
+      const ssml = ssmlWithLang(
+        'en',
+        '<mark name="0"/>One. <mark name="1"/>&amp; <mark name="2"/>Two.',
+      );
+      expect(parseSSMLMarks(ssml).marks.map((m) => m.name)).toEqual(['0', '2']);
+    });
+  });
+});
+
+describe('genSSML and genSSMLRaw', () => {
+  const text = 'Tom & Jerry ran to the <old> "camp" and wrote &lt;p&gt;';
+
+  it('should escape the text sent to Edge', () => {
+    // An SSML guide can show a tag at the start of a sentence: it is text too.
+    for (const shown of [text, '<break time="1s"/> pauses here.']) {
+      const ssml = genSSML('en-US', shown, 'en-US-AriaNeural', 1);
+      const doc = new DOMParser().parseFromString(ssml, 'application/xml');
+      expect(doc.getElementsByTagName('parsererror')).toHaveLength(0);
+      expect(doc.documentElement.textContent!.trim()).toBe(shown);
+    }
+  });
+
+  it('should read a selection back as it was selected', () => {
+    expect(parseSSMLMarks(genSSMLRaw(text)).marks[0]!.text.trim()).toBe(text);
   });
 });
 

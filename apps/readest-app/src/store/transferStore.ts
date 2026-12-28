@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import type { BaseDir } from '@/types/system';
+import type { CloudSyncProviderKind } from '@/services/sync/cloudSyncProvider';
 import { INDETERMINATE_PROGRESS } from '@/utils/transfer';
 
 export type TransferType = 'upload' | 'download' | 'delete';
 export type TransferStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
-export type TransferKind = 'book' | 'replica';
+export type TransferKind = 'book' | 'replica' | 'file';
 /**
  * Why a transfer was cancelled. 'user' = an explicit cancel action;
  * 'policy' = the app cancelled it because Readest Cloud is not the
@@ -26,6 +27,8 @@ export interface TransferItem {
   kind: TransferKind;
   bookHash: string;
   bookTitle: string;
+  provider?: CloudSyncProviderKind;
+  filePath?: string;
   replicaKind?: string;
   replicaId?: string;
   replicaReincarnation?: string;
@@ -46,6 +49,8 @@ export interface TransferItem {
   completedAt?: number;
   priority: number; // Lower = higher priority
   isBackground: boolean;
+  /** Nobody asked for it (Keep next unread): it waits while on mobile data. */
+  isAutomatic?: boolean;
 }
 
 interface TransferState {
@@ -65,6 +70,7 @@ interface TransferState {
     type: TransferType,
     priority?: number,
     isBackground?: boolean,
+    isAutomatic?: boolean,
   ) => string;
   addReplicaTransfer: (
     replicaKind: string,
@@ -79,6 +85,10 @@ interface TransferState {
       reincarnation?: string;
     },
   ) => string;
+  addFileTransfer: (provider: CloudSyncProviderKind, path: string, type: TransferType) => string;
+  setTransferProvider: (transferId: string, provider: CloudSyncProviderKind) => void;
+  /** Make an automatic download one the reader asked for. */
+  clearAutomatic: (transferId: string) => void;
   removeTransfer: (transferId: string) => void;
   updateTransferProgress: (
     transferId: string,
@@ -174,6 +184,20 @@ export const selectActiveBookDownloadProgress = (
   return progress;
 };
 
+// One book's entry of the map above. Every card on the shelf asks on each store
+// write, so the map is derived once per `transfers` object, not once per card.
+let progressOf: { transfers: Record<string, TransferItem>; map: Record<string, number> } | null =
+  null;
+export const selectBookDownloadProgress = (
+  transfers: Record<string, TransferItem>,
+  bookHash: string,
+): number | null => {
+  if (progressOf?.transfers !== transfers) {
+    progressOf = { transfers, map: selectActiveBookDownloadProgress(transfers) };
+  }
+  return progressOf.map[bookHash] ?? null;
+};
+
 export const useTransferStore = create<TransferState>((set, get) => ({
   transfers: {},
   isQueuePaused: false,
@@ -183,7 +207,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
 
   setIsTransferQueueOpen: (isOpen) => set({ isTransferQueueOpen: isOpen }),
 
-  addTransfer: (bookHash, bookTitle, type, priority = 10, isBackground = false) => {
+  addTransfer: (bookHash, bookTitle, type, priority = 10, isBackground = false, isAutomatic) => {
     const id = generateTransferId();
     const transfer: TransferItem = {
       id,
@@ -201,6 +225,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       createdAt: Date.now(),
       priority,
       isBackground,
+      isAutomatic,
     };
 
     set((state) => ({
@@ -240,6 +265,53 @@ export const useTransferStore = create<TransferState>((set, get) => ({
     }));
 
     return id;
+  },
+
+  // These rows observe work owned by a sync provider, not executable queue jobs.
+  addFileTransfer: (provider, path, type) => {
+    const id = generateTransferId();
+    const now = Date.now();
+    const transfer: TransferItem = {
+      id,
+      kind: 'file',
+      provider,
+      filePath: path,
+      bookHash: '',
+      bookTitle: path.split('/').filter(Boolean).pop() ?? path,
+      type,
+      status: 'in_progress',
+      progress: INDETERMINATE_PROGRESS,
+      totalBytes: 0,
+      transferredBytes: 0,
+      transferSpeed: 0,
+      retryCount: 0,
+      maxRetries: 0,
+      createdAt: now,
+      startedAt: now,
+      priority: 10,
+      isBackground: true,
+    };
+    set((state) => {
+      const transfers = { ...state.transfers, [id]: transfer };
+      // Automatic config/index sync can run throughout a reading session.
+      // Bound its history without dropping active operations or queued jobs.
+      const history = Object.values(transfers)
+        .filter(
+          (entry) => entry.kind === 'file' && !['pending', 'in_progress'].includes(entry.status),
+        )
+        .sort((a, b) => b.createdAt - a.createdAt);
+      for (const entry of history.slice(500)) delete transfers[entry.id];
+      return { transfers };
+    });
+    return id;
+  },
+
+  setTransferProvider: (id, provider) => {
+    set((state) => {
+      const transfer = state.transfers[id];
+      if (!transfer || transfer.provider === provider) return state;
+      return { transfers: { ...state.transfers, [id]: { ...transfer, provider } } };
+    });
   },
 
   removeTransfer: (transferId) => {
@@ -312,12 +384,22 @@ export const useTransferStore = create<TransferState>((set, get) => ({
     });
   },
 
+  clearAutomatic: (transferId) => {
+    set((state) => {
+      const transfer = state.transfers[transferId];
+      if (!transfer) return state;
+      const asked = { ...transfer, isAutomatic: undefined };
+      return { transfers: { ...state.transfers, [transferId]: asked } };
+    });
+  },
+
   retryTransfer: (transferId) => {
     set((state) => {
       const transfer = state.transfers[transferId];
       if (!transfer) return state;
       // Policy cancellations are not retryable: the provider gate would
       // re-cancel the row immediately (cancel-retry-cancel loop).
+      if (transfer.kind === 'file') return state;
       if (transfer.status === 'cancelled' && transfer.cancelReason === 'policy') return state;
 
       return {
@@ -331,6 +413,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
             transferSpeed: 0,
             error: undefined,
             cancelReason: undefined,
+            isAutomatic: undefined,
             startedAt: undefined,
             completedAt: undefined,
           },
@@ -398,11 +481,15 @@ export const useTransferStore = create<TransferState>((set, get) => ({
   clearAll: () => set({ transfers: {} }),
 
   getPendingTransfers: () => {
-    return Object.values(get().transfers).filter((t) => t.status === 'pending');
+    return Object.values(get().transfers).filter(
+      (t) => t.kind !== 'file' && t.status === 'pending',
+    );
   },
 
   getActiveTransfers: () => {
-    return Object.values(get().transfers).filter((t) => t.status === 'in_progress');
+    return Object.values(get().transfers).filter(
+      (t) => t.kind !== 'file' && t.status === 'in_progress',
+    );
   },
 
   getFailedTransfers: () => {
@@ -457,7 +544,14 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       // restore.
       if (transfer.status === 'cancelled' && transfer.cancelReason === 'policy') return;
       const withKind: TransferItem = { ...transfer, kind: transfer.kind ?? 'book' };
-      if (withKind.status === 'in_progress') {
+      if (withKind.kind === 'file' && ['pending', 'in_progress'].includes(withKind.status)) {
+        restoredTransfers[id] = {
+          ...withKind,
+          status: 'cancelled',
+          cancelReason: 'user',
+          completedAt: Date.now(),
+        };
+      } else if (withKind.status === 'in_progress') {
         restoredTransfers[id] = {
           ...withKind,
           status: 'pending',

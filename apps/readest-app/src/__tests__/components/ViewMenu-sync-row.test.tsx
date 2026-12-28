@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -63,7 +65,7 @@ vi.mock('@/store/readerStore', () => ({
   }),
 }));
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({ getConfig: () => ({}), getBookData: () => mockBookData }),
+  ...bookDataStoreHooks(() => ({ getConfig: () => ({}), getBookData: () => mockBookData })),
 }));
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: () => ({
@@ -79,6 +81,9 @@ vi.mock('@/hooks/useCloudSyncStatus', () => ({
   useCloudSyncStatus: () => mockSyncStatus,
 }));
 vi.mock('@/helpers/settings', () => ({ saveViewSettings: vi.fn() }));
+vi.mock('@/components/vocabulary/VocabularyDialog', () => ({
+  setVocabularyDialogVisible: vi.fn(),
+}));
 vi.mock('@/services/constants', () => ({
   MAX_ZOOM_LEVEL: 200,
   MIN_ZOOM_LEVEL: 50,
@@ -93,9 +98,15 @@ vi.mock('@/utils/webtoon', () => ({ getScrollGapAttr: vi.fn() }));
 vi.mock('@/app/reader/hooks/useCapturedTurn', () => ({ applyPageTurnAttributes: vi.fn() }));
 vi.mock('@/utils/config', () => ({ getMaxInlineSize: () => 720 }));
 vi.mock('@/utils/ambientLight', () => ({ nextThemeMode: (mode: string) => mode }));
-vi.mock('@/utils/window', () => ({ tauriHandleToggleFullScreen: vi.fn() }));
+vi.mock('@/utils/window', () => ({ canToggleFullScreen: () => false, toggleFullScreen: vi.fn() }));
 vi.mock('@/utils/event', () => ({
-  eventDispatcher: { dispatch: (...a: unknown[]) => mockDispatch(...a), on: vi.fn(), off: vi.fn() },
+  eventDispatcher: {
+    dispatch: (...a: unknown[]) => mockDispatch(...a),
+    on: vi.fn(),
+    off: vi.fn(),
+    onSync: vi.fn(),
+    offSync: vi.fn(),
+  },
 }));
 
 const ViewMenu = (await import('@/app/reader/components/ViewMenu')).default;
@@ -125,6 +136,23 @@ describe('ViewMenu sync row (issue #5910)', () => {
     expect(screen.queryByText('Sign in to Sync')).toBeNull();
     // ...and names the provider whose status this is.
     expect(screen.getByText('Synced via {{provider}}')).toBeTruthy();
+  });
+
+  // #9822: the menu is as wide as its widest row, often this one, and "Syncing…" is shorter.
+  it('keeps its size when a sync starts, also without a tap', () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(294);
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(68);
+    const { rerender } = render(<ViewMenu bookKey='book-1' />);
+
+    mockSyncStatus = { ...mockSyncStatus, syncing: true, label: 'Syncing…' };
+    rerender(<ViewMenu bookKey='book-1' />);
+
+    const row = screen.getByText('Syncing…').closest<HTMLElement>('[style*="min-height"]');
+    // Up to the screen's width: a phone can be turned while the menu is open.
+    expect(row?.style.minWidth).toBe('min(294px, 100vw - 52px)');
+    expect(row?.style.minHeight).toBe('68px');
+    width.mockRestore();
+    height.mockRestore();
   });
 
   it('syncs every selected provider on tap, not just Readest Cloud', () => {

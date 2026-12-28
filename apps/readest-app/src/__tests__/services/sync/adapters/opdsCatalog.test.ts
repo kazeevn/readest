@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from 'vitest';
 import {
   computeOpdsCatalogContentId,
@@ -45,6 +46,40 @@ const makeRow = (overrides: Partial<ReplicaRow> = {}): ReplicaRow => ({
 });
 
 describe('opdsCatalogAdapter', () => {
+  test('syncs the self-signed certificate choice, including an explicit false', () => {
+    for (const allowSelfSignedCert of [true, false]) {
+      const fields = opdsCatalogAdapter.pack({ ...sample, allowSelfSignedCert });
+      expect(fields['allowSelfSignedCert']).toBe(allowSelfSignedCert);
+      expect(opdsCatalogAdapter.unpack(fields).allowSelfSignedCert).toBe(allowSelfSignedCert);
+      const row = makeRow();
+      row.fields_jsonb['allowSelfSignedCert'] = env(allowSelfSignedCert);
+      expect(opdsCatalogAdapter.unpackRow(row, '')?.allowSelfSignedCert).toBe(allowSelfSignedCert);
+    }
+    // A row published before the option existed leaves it unset (legacy = lenient).
+    expect(opdsCatalogAdapter.unpackRow(makeRow(), '')?.allowSelfSignedCert).toBeUndefined();
+  });
+
+  test('syncs the re-download of updated entries (#8864)', () => {
+    const fields = opdsCatalogAdapter.pack({ ...sample, redownloadUpdated: true });
+    expect(fields['redownloadUpdated']).toBe(true);
+    expect(opdsCatalogAdapter.unpack(fields).redownloadUpdated).toBe(true);
+    const row = makeRow();
+    row.fields_jsonb['redownloadUpdated'] = env(true);
+    expect(opdsCatalogAdapter.unpackRow(row, '')?.redownloadUpdated).toBe(true);
+    expect(opdsCatalogAdapter.unpackRow(makeRow(), '')?.redownloadUpdated).toBeUndefined();
+  });
+
+  // An older version knows only autoDownload, so it reads Show as off (#9252).
+  test('syncs Show new books beside auto-download', () => {
+    const fields = opdsCatalogAdapter.pack({ ...sample, autoDownload: false, showNew: true });
+    expect(fields).toMatchObject({ autoDownload: false, showNew: true });
+    expect(opdsCatalogAdapter.unpack(fields).showNew).toBe(true);
+    const row = makeRow();
+    row.fields_jsonb['showNew'] = env(true);
+    expect(opdsCatalogAdapter.unpackRow(row, '')?.showNew).toBe(true);
+    expect(opdsCatalogAdapter.unpackRow(makeRow(), '')?.showNew).toBeUndefined();
+  });
+
   test('kind + schemaVersion are stable constants', () => {
     expect(opdsCatalogAdapter.kind).toBe('opds_catalog');
     expect(opdsCatalogAdapter.schemaVersion).toBe(1);

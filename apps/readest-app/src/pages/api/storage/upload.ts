@@ -7,6 +7,7 @@ import {
   STORAGE_QUOTA_GRACE_BYTES,
 } from '@/utils/access';
 import { getDownloadSignedUrl, getUploadSignedUrl, isSafeObjectKeyName } from '@/utils/object';
+import { getStorageType } from '@/utils/storage';
 import {
   READEST_PUBLIC_ASSETS_BASE_URL,
   READEST_PUBLIC_STORAGE_BASE_URL,
@@ -16,6 +17,13 @@ import {
 // content-addressed by the caller (media/<kind>/<user-seg>/<hash>.<ext>), so
 // unlike `temp/` objects they are durable and their URLs never rotate.
 const PUBLIC_MEDIA_KINDS = ['book_covers'];
+
+// Media and temp uploads are book cover images in the public bucket; they are
+// not metered, so cap them well above any real cover instead.
+const MAX_PUBLIC_IMAGE_BYTES = 20 * 1024 * 1024;
+
+const isValidFileSize = (size: unknown): size is number =>
+  Number.isSafeInteger(size) && (size as number) > 0;
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   await runMiddleware(req, res, corsAllMethods);
@@ -37,6 +45,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   // namespace (GHSA-mfmj-2frf-vhgw).
   if (!isSafeObjectKeyName(fileName)) {
     return res.status(400).json({ error: 'Invalid fileName' });
+  }
+
+  if (!isValidFileSize(fileSize)) {
+    return res.status(400).json({ error: 'Invalid fileSize' });
+  }
+  if ((media || temp) && fileSize > MAX_PUBLIC_IMAGE_BYTES) {
+    return res.status(413).json({ error: 'File too large' });
   }
 
   if (media) {
@@ -86,45 +101,40 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   try {
-    if (!fileName || !fileSize) {
-      return res.status(400).json({ error: 'Missing file info' });
-    }
-
-    // `quota` is an entitlement — it only moves on purchase or refund, so
-    // reading it from the token is fine. `usage` is a live counter: the claim
-    // is frozen when the access token is minted, so authorising against it
-    // measured every upload in that window against the same stale baseline
-    // and let an account keep uploading past its quota until the token
-    // refreshed. Read the counter the trigger maintains instead, and fall
-    // back to the claim rather than to zero if the row can't be read.
     const { usage: claimUsage, quota } = getStoragePlanData(token);
-    const supabase = createSupabaseAdminClient();
-    const { data: planRow } = await supabase
-      .from('plans')
-      .select('storage_usage_bytes')
-      .eq('id', user.id)
-      .single();
-    const usage = planRow?.storage_usage_bytes ?? claimUsage;
-
-    if (usage + fileSize > quota + STORAGE_QUOTA_GRACE_BYTES) {
-      return res.status(403).json({ error: 'Insufficient storage quota', usage });
-    }
-
     const fileKey = `${user.id}/${fileName}`;
+    const supabase = createSupabaseAdminClient();
     const { data: existingRecord, error: fetchError } = await supabase
       .from('files')
-      .select('*')
+      .select('id, file_size')
       .eq('user_id', user.id)
       .eq('file_key', fileKey)
       .limit(1)
-      .single();
+      .maybeSingle();
+    if (fetchError) return res.status(500).json({ error: fetchError.message });
 
-    if (fetchError && fetchError.code !== 'PGRST116') {
-      return res.status(500).json({ error: fetchError.message });
-    }
-    let objSize = fileSize;
+    // A new file's row is its reservation: insert it first, then check the
+    // quota. The trigger on `files` has already added the row to
+    // `plans.storage_usage_bytes`, so the counter includes this upload and
+    // every one committed before it; checking before the insert let
+    // concurrent requests all pass against the same usage. The token's usage
+    // claim is frozen when the token is minted, so it is only the fallback
+    // where there is no `plans` row.
+    //
+    // S3 refuses a body of any size but the signed one, so there a re-upload
+    // of another size (a changed cover, #9126) resizes the row the same way.
+    // R2 signs only the host, and its rows keep the first size.
+    let added = 0;
+    let insertedId: string | null = null;
     if (existingRecord) {
-      objSize = existingRecord.file_size;
+      if (getStorageType() === 's3' && existingRecord.file_size !== fileSize) {
+        const { error: resizeError } = await supabase
+          .from('files')
+          .update({ file_size: fileSize })
+          .eq('id', existingRecord.id);
+        if (resizeError) return res.status(500).json({ error: resizeError.message });
+        added = fileSize - existingRecord.file_size;
+      }
     } else {
       const { data: inserted, error: insertError } = await supabase
         .from('files')
@@ -138,23 +148,49 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
             file_size: fileSize,
           },
         ])
-        .select()
+        .select('id')
         .single();
-      console.log('Inserted record:', inserted);
       if (insertError) return res.status(500).json({ error: insertError.message });
+      insertedId = inserted.id;
+      added = fileSize;
+    }
+
+    const dropReservation = async () => {
+      if (insertedId) {
+        await supabase.from('files').delete().eq('id', insertedId);
+      } else if (existingRecord && added) {
+        await supabase
+          .from('files')
+          .update({ file_size: existingRecord.file_size })
+          .eq('id', existingRecord.id);
+      }
+    };
+    const { data: planRow, error: planError } = await supabase
+      .from('plans')
+      .select('storage_usage_bytes')
+      .eq('id', user.id)
+      .single();
+    // Only a missing row or a missing `plans` table (self-hosted) falls back;
+    // any other failure must not pass the check on the stale claim.
+    if (planError && !['PGRST116', 'PGRST205', '42P01'].includes(planError.code)) {
+      await dropReservation();
+      return res.status(500).json({ error: 'Could not read storage usage' });
+    }
+    const usage = planRow?.storage_usage_bytes ?? Math.max(0, claimUsage + added);
+
+    if (added > 0 && usage > quota + STORAGE_QUOTA_GRACE_BYTES) {
+      await dropReservation();
+      return res.status(403).json({ error: 'Insufficient storage quota', usage: usage - added });
     }
 
     try {
-      const uploadUrl = await getUploadSignedUrl(fileKey, objSize, 1800);
+      const uploadUrl = await getUploadSignedUrl(fileKey, fileSize, 1800);
 
-      res.status(200).json({
-        uploadUrl,
-        fileKey,
-        usage: usage + fileSize,
-        quota,
-      });
+      res.status(200).json({ uploadUrl, fileKey, usage, quota });
     } catch (error) {
       console.error('Error creating presigned post:', error);
+      // Don't leave a row behind for an upload that can never happen.
+      await dropReservation();
       res.status(500).json({ error: 'Could not create presigned post' });
     }
   } catch (error) {

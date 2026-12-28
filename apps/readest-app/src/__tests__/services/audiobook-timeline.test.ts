@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { AudiobookTimeline } from '@/services/audiobook/AudiobookTimeline';
 import type { ABSChapter, ABSTrack } from '@/types/audiobookshelf';
@@ -56,7 +57,16 @@ describe('AudiobookTimeline', () => {
   it('handles a chapterless book', () => {
     const bare = new AudiobookTimeline(tracks, []);
     expect(bare.chapterAt(50)).toBeNull();
-    expect(bare.nextChapterStart(50)).toBeNull();
+  });
+
+  // An audiobook from an OPDS catalog has no chapters, only its files.
+  it('jumps between the tracks of a chapterless book', () => {
+    const bare = new AudiobookTimeline(tracks, []);
+    expect(bare.nextChapterStart(50)).toBe(100);
+    expect(bare.nextChapterStart(100)).toBe(150);
+    expect(bare.nextChapterStart(200)).toBeNull();
+    expect(bare.prevChapterStart(170)).toBe(150); // 20s into the track -> restart it
+    expect(bare.prevChapterStart(153)).toBe(100); // 3s into it -> the one before
     expect(bare.prevChapterStart(50)).toBe(0);
   });
 

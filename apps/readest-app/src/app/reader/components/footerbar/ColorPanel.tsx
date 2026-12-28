@@ -1,18 +1,18 @@
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { PiSun, PiMoon } from 'react-icons/pi';
-import { TbSunMoon } from 'react-icons/tb';
-import { MdOutlineSensors } from 'react-icons/md';
+import { PiSun } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useDeviceControlStore } from '@/store/deviceStore';
 import { saveSysSettings } from '@/helpers/settings';
-import { themes } from '@/styles/themes';
+import { customThemeToTheme, themes } from '@/styles/themes';
 import { debounce } from '@/utils/debounce';
-import { nextThemeMode } from '@/utils/ambientLight';
 import Slider from '@/components/Slider';
+import { SettingLabel } from '@/components/settings/primitives';
+import ThemeModeSelector from '@/components/settings/theme/ThemeModeSelector';
+import { ANDROID_BOTTOM_INSET, getPanelMaxHeight } from './utils';
 
 const SCREEN_BRIGHTNESS_LIMITS = {
   MIN: 0,
@@ -39,6 +39,12 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   const { settings } = useSettingsStore();
   const { getScreenBrightness, setScreenBrightness } = useDeviceControlStore();
   const { themeMode, themeColor, isDarkMode, setThemeMode, setThemeColor } = useThemeStore();
+
+  const customThemes = settings.globalReadSettings?.customThemes;
+  const allThemes = useMemo(
+    () => themes.concat((customThemes ?? []).map(customThemeToTheme)),
+    [customThemes],
+  );
 
   const [screenBrightnessValue, setScreenBrightnessValue] = useState(
     settings.screenBrightness >= 0 ? settings.screenBrightness : SCREEN_BRIGHTNESS_LIMITS.DEFAULT,
@@ -77,10 +83,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
     [appService, debouncedSetScreenBrightness],
   );
 
-  const cycleThemeMode = () => {
-    setThemeMode(nextThemeMode(themeMode, !!appService?.hasAmbientLightSensor));
-  };
-
+  const bottom = appService?.isAndroidApp ? `calc(${ANDROID_BOTTOM_INSET} + 64px)` : bottomOffset;
   const classes = clsx(
     'footerbar-color-mobile not-eink:bg-base-200 eink:bg-base-100 absolute flex w-full flex-col items-center gap-y-8 px-4 transition-all',
     'eink:border-base-content eink:border-t',
@@ -90,7 +93,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
     // player measures it to stack above the expanded panel.
     'pb-4 pt-8',
     actionTab === 'color'
-      ? 'pointer-events-auto translate-y-0 ease-out'
+      ? 'pointer-events-auto translate-y-0 overflow-y-auto ease-out'
       : 'pointer-events-none invisible translate-y-full overflow-hidden ease-in',
   );
 
@@ -98,9 +101,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
     <div
       className={classes}
       style={{
-        bottom: appService?.isAndroidApp
-          ? `calc(env(safe-area-inset-bottom) + 64px)`
-          : bottomOffset,
+        bottom,
+        maxHeight: getPanelMaxHeight(bottom),
         ...insetStyle,
       }}
     >
@@ -133,15 +135,23 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
         />
       )}
 
-      <div className='w-full'>
+      <div className='settings-content w-full'>
+        <div className='-mx-2 pb-2'>
+          <ThemeModeSelector
+            themeMode={themeMode}
+            onThemeModeChange={setThemeMode}
+            hasAmbientLightSensor={!!appService?.hasAmbientLightSensor}
+            trackClassName='bg-base-300/40'
+          />
+        </div>
         <div className='flex items-center justify-between p-2'>
-          <span className='text-sm font-medium'>{_('Color')}</span>
+          <SettingLabel>{_('Color')}</SettingLabel>
         </div>
         <div
           className='flex gap-3 overflow-x-auto p-2'
           style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
         >
-          {themes.map(({ name, label, colors }) => (
+          {allThemes.map(({ name, label, colors }) => (
             <button
               key={name}
               onClick={() => setThemeColor(name)}
@@ -160,33 +170,6 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
               <span className='text-xs font-medium'>{_(label)}</span>
             </button>
           ))}
-          <button
-            onClick={() => cycleThemeMode()}
-            className={clsx(
-              'flex shrink-0 flex-col items-center justify-center rounded-lg p-3 transition-all',
-              'h-[40px] min-w-[80px]',
-              themeMode === 'dark'
-                ? 'ring-primary ring-offset-base-200 ring-2 ring-offset-2'
-                : 'hover:opacity-80',
-            )}
-            style={{
-              backgroundColor: (themes.find((t) => t.name === themeColor) || themes[0]!).colors
-                .dark['base-100'],
-              color: (themes.find((t) => t.name === themeColor) || themes[0]!).colors.dark[
-                'base-content'
-              ],
-            }}
-          >
-            {themeMode === 'light' ? (
-              <PiSun size={20} />
-            ) : themeMode === 'dark' ? (
-              <PiMoon size={20} />
-            ) : themeMode === 'ambient' ? (
-              <MdOutlineSensors size={20} />
-            ) : (
-              <TbSunMoon size={20} />
-            )}
-          </button>
         </div>
       </div>
     </div>

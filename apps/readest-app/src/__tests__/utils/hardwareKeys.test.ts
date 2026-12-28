@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, test, expect } from 'vitest';
 import {
   normalizeNativeKey,
@@ -7,6 +8,7 @@ import {
   matchesBinding,
   resolvePageTurn,
   isPencilNativeKey,
+  normalizeGamepadInput,
 } from '@/utils/keybinding';
 import { HardwarePageTurnerSettings } from '@/types/settings';
 
@@ -292,5 +294,82 @@ describe('Apple Pencil native keys (#5501)', () => {
     expect(resolvePageTurn(pencilSettings, { source: 'native', id: 'PencilSqueeze' })).toBe(
       'pagePrev',
     );
+  });
+});
+
+describe('pen gesture native keys (#7875)', () => {
+  test('maps pen gesture ids to brand-neutral labels', () => {
+    expect(normalizeNativeKey('PenSqueeze')).toEqual({
+      source: 'native',
+      id: 'PenSqueeze',
+      label: 'Pen Squeeze',
+    });
+    expect(normalizeNativeKey('PenSlideUp')).toEqual({
+      source: 'native',
+      id: 'PenSlideUp',
+      label: 'Pen Slide Up',
+    });
+    expect(normalizeNativeKey('PenSlideDown')).toEqual({
+      source: 'native',
+      id: 'PenSlideDown',
+      label: 'Pen Slide Down',
+    });
+  });
+
+  test('isPencilNativeKey treats pen gestures as stylus keys', () => {
+    expect(isPencilNativeKey('PenSqueeze')).toBe(true);
+    expect(isPencilNativeKey('PenSlideUp')).toBe(true);
+    expect(isPencilNativeKey('PenSlideDown')).toBe(true);
+    expect(isPencilNativeKey('PenDoubleTap')).toBe(false);
+  });
+
+  test('resolvePageTurn resolves bound pen gestures', () => {
+    const settings: HardwarePageTurnerSettings = {
+      enabled: true,
+      bindings: {
+        pagePrev: { source: 'native', id: 'PenSlideUp', label: 'Pen Slide Up' },
+        pageNext: { source: 'native', id: 'PenSlideDown', label: 'Pen Slide Down' },
+        sectionPrev: null,
+        sectionNext: null,
+        refresh: null,
+      },
+    };
+    expect(resolvePageTurn(settings, { source: 'native', id: 'PenSlideDown' })).toBe('pageNext');
+    expect(resolvePageTurn(settings, { source: 'native', id: 'PenSlideUp' })).toBe('pagePrev');
+  });
+});
+
+describe('normalizeGamepadInput (#7201, #8599)', () => {
+  test('names standard-layout buttons and stick directions', () => {
+    expect(normalizeGamepadInput('Button0', true)).toEqual({
+      source: 'gamepad',
+      id: 'Button0',
+      label: 'Button A',
+    });
+    expect(normalizeGamepadInput('Button12', true).label).toBe('D-pad Up');
+    expect(normalizeGamepadInput('Axis0+', true).label).toBe('Left Stick Right');
+    expect(normalizeGamepadInput('Axis3-', true).label).toBe('Right Stick Up');
+  });
+
+  test('keeps the raw input name for a controller without the standard layout', () => {
+    expect(normalizeGamepadInput('Button0', false)).toEqual({
+      source: 'gamepad',
+      id: 'Button0',
+      label: 'Button0',
+    });
+  });
+
+  test('does not confuse a controller button with the keyboard key of the same letter', () => {
+    const settings: HardwarePageTurnerSettings = {
+      enabled: true,
+      bindings: {
+        pagePrev: null,
+        pageNext: normalizeGamepadInput('Button0', true),
+        sectionPrev: null,
+        sectionNext: null,
+      },
+    };
+    expect(resolvePageTurn(settings, { source: 'gamepad', id: 'Button0' })).toBe('pageNext');
+    expect(resolvePageTurn(settings, normalizeDomKeyEvent({ code: 'KeyA', key: 'a' }))).toBeNull();
   });
 });

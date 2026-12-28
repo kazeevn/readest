@@ -4,7 +4,8 @@ import { EnvConfigType } from '@/services/environment';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
-import { getStyles } from '@/utils/style';
+import { BOOK_SETTINGS } from '@/utils/bookSettings';
+import { applyTranslationStyle, getStyles } from '@/utils/style';
 
 /**
  * Resolve the effective background texture for the library page (issue #4743).
@@ -60,30 +61,41 @@ export const saveViewSettings = async <K extends keyof ViewSettings>(
   value: ViewSettings[K],
   skipGlobal = false,
   applyStyles = true,
+  isGlobal?: boolean,
 ) => {
   const { settings, setSettings, saveSettings } = useSettingsStore.getState();
   const { bookKeys, getView, getViewState, getViewSettings, setViewSettings } =
     useReaderStore.getState();
   const { getConfig, saveConfig } = useBookDataStore.getState();
 
-  const applyViewSettings = async (bookKey: string) => {
-    const viewSettings = getViewSettings(bookKey);
-    const viewState = getViewState(bookKey);
-    if (bookKey && viewSettings && viewSettings[key] !== value) {
+  const applyViewSettings = async (bookKeys: string[]) => {
+    const toSave: string[] = [];
+    for (const bookKey of bookKeys) {
+      const viewSettings = getViewSettings(bookKey);
+      if (!viewSettings || viewSettings[key] === value) continue;
       viewSettings[key] = value;
       setViewSettings(bookKey, viewSettings);
       if (applyStyles) {
         const view = getView(bookKey);
         view?.renderer.setStyles?.(getStyles(viewSettings));
+        // Paragraph Mode shows its paragraph in the app's document, under these.
+        applyTranslationStyle(viewSettings);
       }
-      const config = getConfig(bookKey);
-      if (viewState?.isPrimary && config) {
-        await saveConfig(envConfig, bookKey, config, settings);
-      }
+      const isBookSetting = (BOOK_SETTINGS as readonly string[]).includes(key);
+      if (getViewState(bookKey)?.isPrimary || isBookSetting) toSave.push(bookKey);
     }
+    // A book's file leaves out what equals the settings for all books. Compared with those from
+    // before this change, or before every open book has it, the change would go in as its own.
+    const { settings } = useSettingsStore.getState();
+    await Promise.all(
+      toSave.map((bookKey) => {
+        const config = getConfig(bookKey);
+        return config && saveConfig(envConfig, bookKey, config, settings);
+      }),
+    );
   };
 
-  const isSettingsGlobal = getViewSettings(bookKey)?.isGlobal ?? true;
+  const isSettingsGlobal = isGlobal ?? getViewSettings(bookKey)?.isGlobal ?? true;
   if (isSettingsGlobal && !skipGlobal) {
     // Build a NEW settings object (and a NEW globalViewSettings) so the
     // settingsStore subscriber that gates replica push fires — it compares
@@ -97,12 +109,12 @@ export const saveViewSettings = async <K extends keyof ViewSettings>(
     };
     setSettings(nextSettings);
 
-    for (const bookKey of bookKeys) {
-      await applyViewSettings(bookKey);
-    }
-    await saveSettings(envConfig, nextSettings);
+    // Start the save with the change, not after the open books' config writes:
+    // a window re-reads settings.json when another window saves (#8532), and
+    // must find this change there.
+    await Promise.all([saveSettings(envConfig, nextSettings), applyViewSettings(bookKeys)]);
   } else if (bookKey) {
-    await applyViewSettings(bookKey);
+    await applyViewSettings([bookKey]);
   }
 };
 

@@ -10,6 +10,14 @@ import { setBookGroup } from '@/utils/book';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useLibraryStore } from '@/store/libraryStore';
+import { useSettingsStore } from '@/store/settingsStore';
+import { readBookshelves } from '@/services/bookshelves/state';
+import { saveBookshelfGroupChanges } from '@/services/bookshelves/groupChanges';
+import {
+  renameBookshelfGroupOrder,
+  renameBookshelfOrderTimes,
+} from '@/services/bookshelves/ordering';
+import { eventDispatcher } from '@/utils/event';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { BOOK_UNGROUPED_ID, BOOK_UNGROUPED_NAME } from '@/services/constants';
@@ -34,7 +42,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
   onConfirm,
 }) => {
   const _ = useTranslation();
-  const { appService } = useEnv();
+  const { appService, envConfig } = useEnv();
   const {
     setLibrary,
     addGroup,
@@ -53,15 +61,24 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
   const [isRenaming, setIsRenaming] = useState(false);
   const [originalGroupName, setOriginalGroupName] = useState<string | null>(null);
 
-  const divRef = useKeyDownActions({ onCancel, onConfirm });
+  const savingRef = useRef(false);
+  const divRef = useKeyDownActions({
+    onCancel,
+    onConfirm: () => {
+      if (!showInput && !savingRef.current) onConfirm();
+    },
+  });
   const editorRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const iconSize = useResponsiveSize(16);
 
   const allGroups = getGroups();
   const currentGroups = getGroupsByParent(currentPath);
   const groupNameUpdatedAt = useMemo(() => buildGroupNameUpdatedAt(libraryBooks), [libraryBooks]);
   const sortedCurrentGroups = [...currentGroups].sort(
-    (a, b) => (groupNameUpdatedAt.get(b.name) ?? 0) - (groupNameUpdatedAt.get(a.name) ?? 0),
+    (a, b) =>
+      Number(b.id === newGroup?.id) - Number(a.id === newGroup?.id) ||
+      (groupNameUpdatedAt.get(b.name) ?? 0) - (groupNameUpdatedAt.get(a.name) ?? 0),
   );
   const currentGroupsList =
     newGroup &&
@@ -138,27 +155,59 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
     onConfirm();
   };
 
-  const handleConfirmCreateGroup = () => {
+  const handleConfirmCreateGroup = async () => {
+    if (savingRef.current) return;
     let groupName = editGroupName.trim();
     if (groupName) {
       if (isRenaming && originalGroupName) {
         // Renaming existing group
         const oldGroupName = originalGroupName;
-
-        // Update the group name for all books in this group and nested groups
-        libraryBooks.forEach((book) => {
-          if (book.groupName === oldGroupName) {
-            setBookGroup(book, getGroupId(groupName), groupName);
-          } else if (book.groupName?.startsWith(oldGroupName + '/')) {
-            const newName = book.groupName.replace(oldGroupName, groupName);
-            setBookGroup(book, getGroupId(newName), newName);
-          }
+        const base = readBookshelves(useSettingsStore.getState().settings);
+        const names = getGroups().map((group) => group.name);
+        const draft = base.map((shelf) => {
+          const manualOrder = renameBookshelfGroupOrder(
+            shelf.manualOrder,
+            names,
+            oldGroupName,
+            groupName,
+          );
+          return manualOrder === shelf.manualOrder
+            ? shelf
+            : {
+                ...shelf,
+                manualOrder,
+                manualOrderUpdatedAt: renameBookshelfOrderTimes(
+                  shelf.manualOrderUpdatedAt,
+                  oldGroupName,
+                  groupName,
+                ),
+              };
         });
-
-        setLibrary([...libraryBooks]);
-        appService?.saveLibraryBooks(libraryBooks);
-
-        refreshGroups();
+        const changed = useLibraryStore
+          .getState()
+          .library.filter(
+            (book) =>
+              !book.deletedAt &&
+              (book.groupName === oldGroupName || book.groupName?.startsWith(oldGroupName + '/')),
+          )
+          .map((book) => {
+            const next = { ...book };
+            const newName = groupName + book.groupName!.slice(oldGroupName.length);
+            setBookGroup(next, getGroupId(newName), newName);
+            return next;
+          });
+        savingRef.current = true;
+        try {
+          await saveBookshelfGroupChanges(envConfig, base, draft, changed);
+        } catch {
+          eventDispatcher.dispatch('toast', {
+            type: 'error',
+            message: _('Failed to save bookshelves.'),
+          });
+          return;
+        } finally {
+          savingRef.current = false;
+        }
         // A rename is complete on its own. Left open, Confirm would move the
         // whole selected subtree into one group and flatten its nested groups.
         onConfirm();
@@ -172,6 +221,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         setNewGroup(newGroup);
         setSelectedGroup(newGroup);
         setShowInput(false);
+        if (listRef.current) listRef.current.scrollTop = 0;
         const parentGroup = getParentPath(groupName);
         if (parentGroup) {
           setCurrentPath(parentGroup);
@@ -248,7 +298,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
       <div
         ref={divRef}
         className={clsx(
-          'modal-box bg-base-100 overflow-y-auto rounded-2xl shadow-xl',
+          'modal-box bg-base-100 flex flex-col overflow-y-auto rounded-2xl shadow-xl',
           'max-h-[85%] w-[95%] min-w-64 max-w-[440px] p-6 sm:w-[70%]',
         )}
       >
@@ -290,14 +340,15 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
                 ref={editorRef}
                 value={editGroupName}
                 onChange={(e) => setEditGroupName(e.target.value)}
-                onKeyDown={(e) => {
+                onKeyDownCapture={(e) => {
+                  e.stopPropagation();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') handleConfirmCreateGroup();
                   if (e.key === 'Escape') {
                     setShowInput(false);
                     setIsRenaming(false);
                     setOriginalGroupName(null);
                   }
-                  e.stopPropagation();
                 }}
                 className='input input-ghost w-full border-0 px-2 text-base outline-hidden! sm:text-sm'
               />
@@ -309,7 +360,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
                 )}
                 onClick={() => handleConfirmCreateGroup()}
               >
-                <div className='pr-1 align-bottom text-base text-blue-500 sm:text-sm'>
+                <div className='pe-1 align-bottom text-base text-blue-500 sm:text-sm'>
                   {_('Save')}
                 </div>
               </button>
@@ -324,7 +375,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
               onClick={handleNavigateBack}
               className='hover:bg-base-300 flex items-center gap-1 rounded-sm px-2 py-1'
             >
-              <IoMdArrowBack size={iconSize} />
+              <IoMdArrowBack size={iconSize} className='rtl:-scale-x-100' />
             </button>
             <button
               onClick={() => handleNavigateToPath(undefined)}
@@ -336,7 +387,10 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
               const isLast = index === array.length - 1;
               return (
                 <React.Fragment key={index}>
-                  <MdChevronRight size={iconSize} className='text-neutral-content' />
+                  <MdChevronRight
+                    size={iconSize}
+                    className='text-neutral-content rtl:-scale-x-100'
+                  />
                   {isLast ? (
                     <span className='truncate rounded-sm px-2 py-1'>{crumb.name}</span>
                   ) : (
@@ -354,7 +408,10 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         )}
 
         {/* Groups list */}
-        <ul className='groups-list mt-4 grid grid-cols-2 gap-2 overflow-x-hidden'>
+        <ul
+          ref={listRef}
+          className='groups-list mt-4 grid min-h-11 grid-cols-2 gap-2 overflow-y-auto overscroll-contain empty:hidden'
+        >
           {currentGroupsList.map((group, index) => {
             const displayName = getDisplayName(group.name);
             const hasChildren = allGroups.some((g) => g.name.startsWith(group.name + '/'));
@@ -384,7 +441,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
                     onClick={() => handleNavigateToGroup(group)}
                     className='hover:bg-base-300 flex shrink-0 items-center rounded-md px-1'
                   >
-                    <MdChevronRight size={iconSize} />
+                    <MdChevronRight size={iconSize} className='rtl:-scale-x-100' />
                   </button>
                 )}
               </div>
@@ -393,7 +450,7 @@ const GroupingModal: React.FC<GroupingModalProps> = ({
         </ul>
 
         {/* Footer actions */}
-        <div className='mt-6 flex justify-end gap-x-8 p-2'>
+        <div className='mt-6 flex shrink-0 justify-end gap-x-8 p-2'>
           <button onClick={onCancel} className='flex items-center'>
             {_('Cancel')}
           </button>

@@ -265,6 +265,7 @@ const DevicePickerDialog: React.FC<DevicePickerDialogProps> = ({ files, onClose 
           book can be selected while picking a target. Tapping it closes the
           picker, except mid-transfer (matching the Close button). */}
       <div
+        data-capture-blocking-overlay='true'
         className='absolute inset-0 bg-black/50'
         aria-hidden='true'
         onClick={sendState ? undefined : onClose}
@@ -283,7 +284,7 @@ const DevicePickerDialog: React.FC<DevicePickerDialogProps> = ({ files, onClose 
             books being sent on the end side. */}
           <div className='flex items-center justify-between gap-3'>
             <div className='flex min-w-0 items-center gap-3'>
-              <span className='bg-base-content/10 eink-bordered grid h-11 w-11 shrink-0 place-items-center rounded-full'>
+              <span className='not-eink:bg-base-content/10 eink-bordered grid h-11 w-11 shrink-0 place-items-center rounded-full'>
                 <SelfIcon className='text-base-content/80 h-[22px] w-[22px]' />
               </span>
               <div className='flex min-w-0 flex-col'>
@@ -314,7 +315,7 @@ const DevicePickerDialog: React.FC<DevicePickerDialogProps> = ({ files, onClose 
                     className='eink-bordered h-12 w-9 rounded-sm object-cover shadow-sm'
                   />
                 ) : (
-                  <span className='bg-base-content/10 eink-bordered grid h-12 w-9 place-items-center rounded-sm'>
+                  <span className='not-eink:bg-base-content/10 eink-bordered grid h-12 w-9 place-items-center rounded-sm'>
                     <MdMenuBook className='text-base-content/50 h-4 w-4' />
                   </span>
                 )}

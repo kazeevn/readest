@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('@/utils/bridge', () => ({
@@ -106,6 +107,16 @@ describe('KeychainTokenPersistence', () => {
     vi.mocked(clearSecureItem).mockResolvedValueOnce({ success: true });
     await new KeychainTokenPersistence(KEY, LABEL).clear();
     expect(clearSecureItem).toHaveBeenCalledWith({ key: KEY });
+  });
+
+  test('clear rejects when the keychain keeps the token, so Disconnect can say so', async () => {
+    vi.mocked(clearSecureItem).mockResolvedValueOnce({ success: false, error: 'locked' });
+    await expect(new KeychainTokenPersistence(KEY, LABEL).clear()).rejects.toThrow('locked');
+  });
+
+  test('clear rejects when the bridge call fails', async () => {
+    vi.mocked(clearSecureItem).mockRejectedValueOnce(new Error('bridge down'));
+    await expect(new KeychainTokenPersistence(KEY, LABEL).clear()).rejects.toThrow('bridge down');
   });
 });
 

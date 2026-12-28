@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const bridgeBind = vi.fn().mockResolvedValue(undefined);
@@ -8,6 +9,7 @@ vi.mock('@/services/tts/ttsMediaBridge', () => ({
   ttsMediaBridge: {
     bind: (...args: unknown[]) => bridgeBind(...args),
     unbind: () => bridgeUnbind(),
+    refreshPlaybackState: vi.fn(),
   },
   releaseUnblockAudio: () => releaseKeepAlive(),
   unblockAudio: vi.fn(),
@@ -56,7 +58,9 @@ vi.mock('@/services/statistics/ttsStatsRecorder', () => ({
 
 import { TTSSessionManager, getBookHashFromKey } from '@/services/tts/TTSSessionManager';
 import type { TTSController } from '@/services/tts/TTSController';
+import { DAILY_QUOTA_EXCEEDED } from '@/services/tts/providers/types';
 import { eventDispatcher } from '@/utils/event';
+import i18n from '@/i18n/i18n';
 
 class FakeController extends EventTarget {
   // Stands in for a TTSController: the manager gates the stats recorder on
@@ -75,12 +79,12 @@ class FakeController extends EventTarget {
     this.state = state;
     this.dispatchEvent(new CustomEvent('tts-state-change', { detail: { state } }));
   }
-  emitEnded(reason: string) {
+  emitEnded(reason: string, message?: string) {
     this.terminated = true;
-    this.dispatchEvent(new CustomEvent('tts-session-ended', { detail: { reason } }));
+    this.dispatchEvent(new CustomEvent('tts-session-ended', { detail: { reason, message } }));
   }
-  emitMark(cfi: string) {
-    this.dispatchEvent(new CustomEvent('tts-highlight-mark', { detail: { cfi } }));
+  emitMark(cfi: string, range?: Range) {
+    this.dispatchEvent(new CustomEvent('tts-highlight-mark', { detail: { cfi, range } }));
   }
 }
 
@@ -206,6 +210,42 @@ describe('TTSSessionManager', () => {
     expect(manager.getSleepTimer()).toBeNull();
   });
 
+  test('the chosen sleep timer re-arms on the next session after a stop (#7047)', async () => {
+    vi.useFakeTimers();
+    claim();
+    manager.setSleepTimer(600);
+    await manager.stopActive('user');
+    expect(manager.getSleepTimer()).toBeNull();
+
+    claim('hashA-r2', new FakeController());
+    expect(manager.getSleepTimer()?.timeoutSec).toBe(600);
+    expect(manager.getSleepTimer()?.firesAt).toBe(Date.now() + 600_000);
+
+    // Still chosen after it fired and stopped playback.
+    vi.advanceTimersByTime(601_000);
+    vi.useRealTimers();
+    await flush();
+    expect(manager.getActiveSession()).toBeNull();
+    claim('hashB-r1', new FakeController());
+    expect(manager.getSleepTimer()?.timeoutSec).toBe(600);
+  });
+
+  test('choosing no timer or chapter end stops the timer from re-arming', async () => {
+    claim();
+    manager.setSleepTimer(600);
+    manager.setSleepTimer(0);
+    await manager.stopActive('user');
+    claim('hashA-r2', new FakeController());
+    expect(manager.getSleepTimer()).toBeNull();
+
+    manager.setSleepTimer(600);
+    manager.setStopAtChapterEnd(true);
+    await manager.stopActive('user');
+    claim('hashA-r3', new FakeController());
+    expect(manager.getSleepTimer()).toBeNull();
+    expect(manager.getStopAtChapterEnd()).toBe(true);
+  });
+
   test('chapter-end mode reaches the live controller and every controller claimed after', () => {
     claim();
     manager.setStopAtChapterEnd(true);
@@ -229,7 +269,7 @@ describe('TTSSessionManager', () => {
     expect(manager.getStopAtChapterEnd()).toBe(true);
   });
 
-  test('headless persistence writes through setConfig and flushes to disk on stop', async () => {
+  test('headless persistence moves the reading location with the voice and flushes to disk on stop', async () => {
     vi.useFakeTimers();
     claim();
     manager.detach('hashA');
@@ -237,6 +277,7 @@ describe('TTSSessionManager', () => {
     expect(setConfig).toHaveBeenCalledWith(
       'hashA-r1',
       expect.objectContaining({
+        location: 'epubcfi(/6/8!/4/2)',
         viewSettings: expect.objectContaining({ ttsLocation: 'epubcfi(/6/8!/4/2)' }),
       }),
     );
@@ -249,6 +290,18 @@ describe('TTSSessionManager', () => {
     claim();
     controller.emitMark('epubcfi(/6/8!/4/4)');
     expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  test('an attached view in a backgrounded app moves the reading location and saves it', () => {
+    vi.stubGlobal('document', { visibilityState: 'hidden' });
+    claim();
+    controller.emitMark('epubcfi(/6/8!/4/6)');
+    expect(setConfig).toHaveBeenCalledWith(
+      'hashA-r1',
+      expect.objectContaining({ location: 'epubcfi(/6/8!/4/6)' }),
+    );
+    expect(saveConfig).toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 
   test('release clears the slot without shutting the controller down', () => {
@@ -265,11 +318,12 @@ describe('TTSSessionManager', () => {
     expect(recorder.session.bookKey).toBe('hashA-r1');
 
     controller.emitState('playing');
-    controller.emitMark('epubcfi(/6/8!/4/4)');
+    const sentence = {} as Range;
+    controller.emitMark('epubcfi(/6/8!/4/4)', sentence);
     controller.emitState('paused');
 
     expect(recorder.onPlaybackState.mock.calls.flat()).toEqual(['playing', 'paused']);
-    expect(recorder.onMark).toHaveBeenCalledWith('epubcfi(/6/8!/4/4)');
+    expect(recorder.onMark).toHaveBeenCalledWith('epubcfi(/6/8!/4/4)', sentence);
   });
 
   test('exposes the relayed playback state for listeners that mount mid-session', () => {
@@ -389,5 +443,63 @@ describe('TTSSessionManager', () => {
     claim();
     expect(statsMocks.instances).toHaveLength(2);
     expect(statsMocks.instances[0]!.stop).toHaveBeenCalled();
+  });
+
+  test('leaves the daily limit message up in the reader, which says more', async () => {
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    const toasts = () =>
+      dispatch.mock.calls
+        .filter(([event]) => event === 'toast')
+        .map(([, detail]) => (detail as { message: string }).message);
+    try {
+      claim();
+      controller.emitEnded('error', DAILY_QUOTA_EXCEEDED);
+      await flush();
+      expect(toasts()).toEqual([]);
+
+      // With the book closed there is no reader to show it.
+      const closed = new FakeController();
+      closed.isViewAttached = false;
+      claim('hashB-r1', closed);
+      closed.emitEnded('error', DAILY_QUOTA_EXCEEDED);
+      await flush();
+      expect(toasts()).toEqual(['Read aloud stopped: Alice']);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  test("tells the listener in their language, not in the code's English", async () => {
+    const t = vi.spyOn(i18n, 't').mockImplementation(((key: string) => `de: ${key}`) as never);
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    try {
+      claim();
+      manager.detach('hashA');
+      const other = new FakeController();
+      claim('hashB-r1', other);
+      await flush();
+      manager.detach('hashB');
+      other.emitEnded('error');
+      await flush();
+      const inReader = new FakeController();
+      claim('hashC-r1', inReader);
+      inReader.emitEnded('error');
+      await flush();
+      const messages = dispatch.mock.calls
+        .filter(([event]) => event === 'toast')
+        .map(([, detail]) => (detail as { message: string }).message.split(': ').slice(0, 2));
+      expect(messages).toEqual([
+        ['de', 'Reading aloud continues in the background'],
+        ['de', 'Stopped reading aloud'],
+        ['de', 'Reading aloud continues in the background'],
+        ['de', 'Read aloud stopped'],
+        ['de', 'Read aloud stopped'],
+      ]);
+    } finally {
+      dispatch.mockRestore();
+      vi.unstubAllGlobals();
+      t.mockRestore();
+    }
   });
 });

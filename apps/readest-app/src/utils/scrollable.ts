@@ -1,6 +1,6 @@
 // Makes wide/tall block content (tables, code blocks, equations) scroll inside the
-// reading column instead of overflowing the page, and routes touch/wheel gestures so
-// scrolling a box never turns the page. The matching CSS lives in getLayoutStyles()
+// reading column and gives scroll boxes priority when routing touch/wheel gestures.
+// The matching CSS lives in getLayoutStyles()
 // in ./style.ts and keys off these class names.
 
 export const SCROLL_WRAPPER_CLASS = 'scroll-wrapper';
@@ -9,18 +9,24 @@ export const SCROLL_WRAPPER_CLASS = 'scroll-wrapper';
 // keeps the default overflow:auto and scrolls. Toggled by updateTableFit.
 export const SCROLL_WRAPPER_FIT_CLASS = 'scroll-wrapper-fit';
 // Only the wrapper that applyScrollableStyle injects (around tables and display
-// equations) captures swipe/wheel gestures so scrolling it doesn't turn the page.
-// pre/code rely on native overflow scrolling and aren't routed; a bare <math> can't
-// scroll itself (its box reports no overflow) — it's wrapped instead.
-const SCROLLABLE_SELECTOR = `.${SCROLL_WRAPPER_CLASS}`;
+// equations), or the display <math> in it, captures swipe/wheel gestures so
+// scrolling it doesn't turn the page. pre/code and inline math aren't routed.
+// Chromium clamps a display <math> to the column (style.ts) and scrolls it itself,
+// so its wrapper measures as fit; in WebKit the overflow reaches the wrapper.
+const SCROLLABLE_SELECTOR = `.${SCROLL_WRAPPER_CLASS}, .${SCROLL_WRAPPER_CLASS} > math`;
 const SCROLL_WRAPPER_TOLERANCE_PX = 4;
+const TOUCH_SLOP_PX = 8;
+// Set on <html> when links get an enlarged hit area (applyLinkHitArea in ./style.ts),
+// which reaches this far past each link.
+export const LINK_HIT_AREA_CLASS = 'link-hit-area';
+export const LINK_HIT_AREA_PX = 10;
 const SCROLL_WRAPPER_TOUCH_SCROLL_FLAG = 'data-readest-scroll-wrapper-touch-scroll';
 
 const canScrollX = (el: Element) => el.scrollWidth - el.clientWidth > SCROLL_WRAPPER_TOLERANCE_PX;
 const canScrollY = (el: Element) => el.scrollHeight - el.clientHeight > SCROLL_WRAPPER_TOLERANCE_PX;
 
 /**
- * Nearest scroll box (table/equation wrapper, pre, or code) that can actually scroll
+ * Nearest scroll box (table/equation wrapper, or display <math>) that can actually scroll
  * the gesture, or null. Walks up so a non-scrollable inner match (inline <code>, a
  * <pre><code> whose <pre> is the real scroller) doesn't shadow a scrollable
  * ancestor (e.g. a wide table wrapping that code).
@@ -33,26 +39,54 @@ export const findScrollableBox = (target: EventTarget | null): HTMLElement | nul
   if (!target || !('closest' in target)) return null;
   let el: Element | null = (target as Element).closest(SCROLLABLE_SELECTOR);
   while (el) {
+    // A fit wrapper is overflow:visible and can't scroll, whatever its scroll sizes say.
+    const fits = el.classList.contains(SCROLL_WRAPPER_FIT_CLASS);
     // Either axis: a tall code block scrolls vertically though it fits horizontally.
-    if (canScrollX(el) || canScrollY(el)) return el as HTMLElement;
+    if (!fits && (canScrollX(el) || canScrollY(el))) return el as HTMLElement;
     el = el.parentElement?.closest(SCROLLABLE_SELECTOR) ?? null;
   }
   return null;
 };
 
 /**
- * A swipe along a box's scrollable axis scrolls the box and never turns the page —
- * the box owns that axis, even when already scrolled to the edge (no chaining into
- * a page turn). A swipe along a non-scrollable axis is left alone, so the reader
- * can still turn pages by swiping the other way over the box.
+ * By default a scroll box owns swipes along each of its scrollable axes,
+ * including at an edge. Swipes along any other axis reach the paginator.
  */
 export const shouldTableScrollConsumeTouch = (
   wrapper: HTMLElement,
   dx: number,
   dy: number,
 ): boolean => {
-  if (Math.abs(dx) > Math.abs(dy)) return Math.abs(dx) >= 8 && canScrollX(wrapper);
-  return Math.abs(dy) >= 8 && canScrollY(wrapper);
+  if (Math.abs(dx) > Math.abs(dy)) return Math.abs(dx) >= TOUCH_SLOP_PX && canScrollX(wrapper);
+  return Math.abs(dy) >= TOUCH_SLOP_PX && canScrollY(wrapper);
+};
+
+/** Finger direction that leaves a full-page table at its current horizontal edge. */
+const getFullPageTableExitDirection = (wrapper: HTMLElement): number => {
+  const doc = wrapper.ownerDocument;
+  if (
+    !doc.body?.classList.contains('paginated-mode') ||
+    !wrapper.firstElementChild?.matches('table') ||
+    !canScrollX(wrapper) ||
+    !canScrollY(wrapper)
+  ) {
+    return 0;
+  }
+  const style = doc.defaultView?.getComputedStyle(wrapper);
+  const pageHeight = Number.parseFloat(style?.getPropertyValue('--available-height') ?? '');
+  if (
+    !(pageHeight > 0) ||
+    wrapper.getBoundingClientRect().height < pageHeight - SCROLL_WRAPPER_TOLERANCE_PX
+  ) {
+    return 0;
+  }
+
+  const extent = wrapper.scrollWidth - wrapper.clientWidth;
+  // Modern browsers expose negative scrollLeft toward the left of an RTL box.
+  const rtl = style?.direction === 'rtl';
+  if (wrapper.scrollLeft <= (rtl ? -extent : 0) + 1) return 1;
+  if (wrapper.scrollLeft >= (rtl ? 0 : extent) - 1) return -1;
+  return 0;
 };
 
 /**
@@ -81,9 +115,14 @@ export const applyTableTouchScroll = (document: Document) => {
   let touchStartX = 0;
   let touchStartY = 0;
   let activeWrapper: HTMLElement | null = null;
+  let exitDirection = 0;
+  let swipeStaysInTable: boolean | undefined;
 
   const onTouchStart = (e: TouchEvent) => {
     activeWrapper = findScrollableBox(e.target);
+    exitDirection =
+      activeWrapper && e.touches.length === 1 ? getFullPageTableExitDirection(activeWrapper) : 0;
+    swipeStaysInTable = undefined;
     if (!activeWrapper) return;
     const touch = e.changedTouches[0];
     if (!touch) return;
@@ -100,6 +139,18 @@ export const applyTableTouchScroll = (document: Document) => {
 
     const dx = touch.screenX - touchStartX;
     const dy = touch.screenY - touchStartY;
+    if (exitDirection) {
+      // Decide once per swipe, so a drag inside the table cannot turn a page
+      // when it reaches an edge or reverses direction before release.
+      if (
+        swipeStaysInTable === undefined &&
+        Math.max(Math.abs(dx), Math.abs(dy)) >= TOUCH_SLOP_PX
+      ) {
+        swipeStaysInTable = Math.abs(dx) <= Math.abs(dy) || Math.sign(dx) !== exitDirection;
+      }
+      if (swipeStaysInTable !== false) e.stopImmediatePropagation();
+      return;
+    }
     if (!shouldTableScrollConsumeTouch(activeWrapper, dx, dy)) return;
 
     e.stopImmediatePropagation();
@@ -160,9 +211,10 @@ const isDisplayMath = (math: Element, win: Window | null): boolean => {
  * container so content wider than the column scrolls instead of overflowing the
  * page. A box that fits is marked fit (overflow:visible — not a scroll container).
  *
- * Math needs the wrapper rather than overflow on the <math> itself: a <math> box
- * reports scrollWidth === clientWidth even when its content overflows, so it can't
- * scroll on its own — but the wrapping <div>'s scrollWidth does reflect the overflow.
+ * Math needs the wrapper as well as overflow on the <math> itself: WebKit's <math>
+ * box reports scrollWidth === clientWidth even when its content overflows, so it
+ * can't scroll on its own — but the wrapping <div>'s scrollWidth does reflect the
+ * overflow. Chromium's <math> scrolls itself, and findScrollableBox routes to it.
  */
 export const applyScrollableStyle = (document: Document) => {
   const win = document.defaultView;
@@ -220,10 +272,36 @@ const hoistNegativeMargins = (
 /**
  * Toggle SCROLL_WRAPPER_FIT_CLASS: a table within tolerance of its column fits
  * (overflow:visible — not a scroll container), a wider one stays overflow:auto.
+ *
+ * A link's enlarged hit area is an absolutely positioned box that counts in the
+ * wrapper's scrollWidth, so a right-aligned link in the last column made a table
+ * that fits scroll by a few pixels (#6857). Overflow no wider than that hit area
+ * still fits when the table's own box is within the column.
  */
 export const updateTableFit = (wrapper: HTMLElement) => {
-  const fits = wrapper.scrollWidth - wrapper.clientWidth <= SCROLL_WRAPPER_TOLERANCE_PX;
-  wrapper.classList.toggle(SCROLL_WRAPPER_FIT_CLASS, fits);
+  const overflow = wrapper.scrollWidth - wrapper.clientWidth;
+  wrapper.classList.toggle(
+    SCROLL_WRAPPER_FIT_CLASS,
+    overflow <= SCROLL_WRAPPER_TOLERANCE_PX || overflowIsLinkHitArea(wrapper, overflow),
+  );
+};
+
+// The overflow is a link's hit area when hit areas are on, the table itself fits,
+// and a link's hit area reaches past the wrapper's edge by that much.
+const overflowIsLinkHitArea = (wrapper: HTMLElement, overflow: number) => {
+  if (overflow > LINK_HIT_AREA_PX + SCROLL_WRAPPER_TOLERANCE_PX) return false;
+  if (!wrapper.ownerDocument.documentElement.classList.contains(LINK_HIT_AREA_CLASS)) return false;
+  const table = wrapper.querySelector<HTMLElement>(':scope > table');
+  if (!table || table.offsetWidth - wrapper.clientWidth > SCROLL_WRAPPER_TOLERANCE_PX) return false;
+  // Only overflow past the end edge scrolls: the right one, or the left one in RTL.
+  const rtl = wrapper.ownerDocument.defaultView?.getComputedStyle(wrapper).direction === 'rtl';
+  const left = wrapper.getBoundingClientRect().left + wrapper.clientLeft;
+  const right = left + wrapper.clientWidth;
+  return [...table.querySelectorAll('a')].some((a) => {
+    const rect = a.getBoundingClientRect();
+    const past = rtl ? left - rect.left : rect.right - right;
+    return past + LINK_HIT_AREA_PX >= overflow - SCROLL_WRAPPER_TOLERANCE_PX;
+  });
 };
 
 /**

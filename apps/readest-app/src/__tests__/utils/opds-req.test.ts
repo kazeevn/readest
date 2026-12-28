@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deserializeCustomHeaders } from '@/utils/customHeaders';
 
@@ -72,6 +73,16 @@ describe('opdsReq', () => {
       expect(needsProxy('/local/path/image.jpg')).toBe(false);
       expect(needsProxy('data:image/png;base64,...')).toBe(false);
     });
+
+    // A self-hosted web app can serve a catalog on its own origin that its
+    // server can't reach through the public URL, while the browser can (#8126).
+    it("fetches only the web app's own origin directly", () => {
+      isWebAppPlatform.mockReturnValue(true);
+      const feed = new URL('/opds/catalog.xml', window.location.href);
+      expect(needsProxy(feed.href)).toBe(false);
+      feed.port = '8787';
+      expect(needsProxy(feed.href)).toBe(true);
+    });
   });
 
   describe('needsNativeImageFetch (#6637)', () => {
@@ -104,23 +115,15 @@ describe('opdsReq', () => {
   describe('getProxiedURL', () => {
     it('should generate proxy URL for image requests without auth', () => {
       const imageUrl = 'http://my-opds-server.local/covers/book.jpg';
-      const proxied = getProxiedURL(imageUrl, '', true);
+      const proxied = getProxiedURL(imageUrl, true);
       expect(proxied).toContain('/api/opds/proxy');
       expect(proxied).toContain('url=' + encodeURIComponent(imageUrl));
       expect(proxied).toContain('stream=true');
     });
 
-    it('should generate proxy URL with auth parameter', () => {
-      const imageUrl = 'http://my-opds-server.local/covers/book.jpg';
-      const auth = 'Basic dXNlcjpwYXNz';
-      const proxied = getProxiedURL(imageUrl, auth, true);
-      // URLSearchParams encodes spaces as '+' rather than '%20'
-      expect(proxied).toContain('auth=Basic+dXNlcjpwYXNz');
-    });
-
     it('should include serialized custom headers in the proxy URL', () => {
       const imageUrl = 'http://my-opds-server.local/covers/book.jpg';
-      const proxied = getProxiedURL(imageUrl, '', true, {
+      const proxied = getProxiedURL(imageUrl, true, {
         'CF-Access-Client-Id': 'client-id',
         'CF-Access-Client-Secret': 'secret',
       });
@@ -150,6 +153,34 @@ describe('opdsReq', () => {
       const url = 'https://standardebooks.org/opds/all';
       const proxied = getProxiedURL(url);
       expect(proxied).toContain('/node-api/opds/proxy');
+    });
+
+    it('uses the node proxy only for a standardebooks.org host, not a URL that mentions it', () => {
+      // Fireside Folio's cover proxy names the Standard Ebooks cover in its query.
+      const url =
+        'https://firesidefolio.com/img/ext?w=400&u=https%3A%2F%2Fstandardebooks.org%2Febooks%2Fa%2Fb%2Fdownloads%2Fcover.jpg';
+      expect(getProxiedURL(url, true)).toMatch(/^\/api\/opds\/proxy\?/);
+      expect(getProxiedURL('https://www.standardebooks.org/feeds/opds')).toMatch(
+        /^\/node-api\/opds\/proxy\?/,
+      );
+    });
+  });
+
+  describe('needsImageProxy', () => {
+    it('loads Standard Ebooks covers directly on the web, and proxies every other cover', async () => {
+      // web.readest.com's proxy gets 403 from standardebooks.org, which serves
+      // covers to browsers with Access-Control-Allow-Origin: *.
+      const { needsImageProxy } = await import('@/app/opds/utils/opdsReq');
+      isWebAppPlatform.mockReturnValue(true);
+      expect(
+        needsImageProxy('https://standardebooks.org/ebooks/a/b/downloads/cover-thumbnail.jpg'),
+      ).toBe(false);
+      expect(
+        needsImageProxy('https://firesidefolio.com/img/ext?u=https%3A%2F%2Fstandardebooks.org'),
+      ).toBe(true);
+      expect(needsImageProxy('https://m.gutenberg.org/cache/epub/1/pg1.cover.medium.jpg')).toBe(
+        true,
+      );
     });
   });
 
@@ -193,15 +224,39 @@ describe('opdsReq', () => {
       expect(headers['Authorization']).toBeUndefined();
     });
 
-    it('passes preemptive auth through the proxy URL when useProxy is true', async () => {
+    it('fetches a same-origin catalog directly, with its credentials and headers (#8126)', async () => {
+      fetchMock.mockResolvedValue(makeResponse({ status: 200, body: '<feed/>' }));
+      const feed = new URL('/opds/catalog.xml', window.location.href).href;
+
+      await fetchWithAuth(feed, 'alice', 's3cret', true, {}, { 'X-Api-Key': 'key' });
+      await fetchWithAuth('https://opds.example.com/feed', undefined, undefined, true);
+
+      const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit];
+      expect(url).toBe(feed);
+      const headers = init.headers as Record<string, string>;
+      expect(headers['Authorization']).toBe(`Basic ${btoa('alice:s3cret')}`);
+      expect(headers['X-Api-Key']).toBe('key');
+      // Kept out of the service worker's offline cache, unlike a proxied feed,
+      // whose cache headers the proxy sets.
+      expect(init.cache).toBe('no-store');
+      const [proxyUrl, proxyInit] = fetchMock.mock.calls[1]! as [string, RequestInit];
+      expect(new URL(proxyUrl, window.location.href).pathname).toBe('/api/opds/proxy');
+      expect(proxyInit.cache).toBeUndefined();
+    });
+
+    it('passes preemptive auth to the proxy as a header, never in its URL', async () => {
       fetchMock.mockResolvedValue(makeResponse({ status: 200, body: '<feed/>' }));
 
       await fetchWithAuth('https://opds.example.com/feed', 'alice', 's3cret', true);
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const proxyUrl = fetchMock.mock.calls[0]![0] as string;
-      const auth = new URL(proxyUrl, 'https://web.readest.com').searchParams.get('auth');
-      expect(auth).toBe(`Basic ${btoa('alice:s3cret')}`);
+      expect(new URL(proxyUrl, 'https://web.readest.com').searchParams.get('auth')).toBeNull();
+      const headers = (fetchMock.mock.calls[0]![1] as RequestInit).headers as Record<
+        string,
+        string
+      >;
+      expect(headers['Authorization']).toBe(`Basic ${btoa('alice:s3cret')}`);
     });
 
     it('recovers when a Digest-only server rejects the preemptive Basic header with 400', async () => {
@@ -252,12 +307,15 @@ describe('opdsReq', () => {
       const res = await fetchWithAuth('http://calibre.example.com/opds', 'alice', 's3cret', true);
 
       expect(fetchMock).toHaveBeenCalledTimes(3);
-      const bareUrl = fetchMock.mock.calls[1]![0] as string;
-      expect(new URL(bareUrl, 'https://web.readest.com').searchParams.get('auth')).toBeNull();
-      const digestUrl = fetchMock.mock.calls[2]![0] as string;
-      expect(new URL(digestUrl, 'https://web.readest.com').searchParams.get('auth')).toMatch(
-        /^Digest /,
-      );
+      const headersOf = (call: number) =>
+        (fetchMock.mock.calls[call]![1] as RequestInit).headers as Record<string, string>;
+      expect(headersOf(1)['Authorization']).toBeUndefined();
+      expect(headersOf(2)['Authorization']).toMatch(/^Digest /);
+      for (const [url] of fetchMock.mock.calls) {
+        expect(
+          new URL(url as string, 'https://web.readest.com').searchParams.get('auth'),
+        ).toBeNull();
+      }
       expect(res.status).toBe(200);
     });
 
@@ -288,6 +346,28 @@ describe('opdsReq', () => {
       const headers = init.headers as Record<string, string>;
       expect(headers['Authorization']).toMatch(/^Digest /);
       expect(res.status).toBe(200);
+    });
+  });
+
+  describe('a proxied feed that was redirected', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each([
+      ['the address the proxy ended at', { 'X-Final-URL': 'https://x.org/opds/' }, '/opds/search'],
+      ['its own address without one', {}, '/search'],
+    ])('resolves links against %s', async (_name, headers: Record<string, string>, expected) => {
+      const fetchSpy = vi.fn(async (url: string) => {
+        const res = new Response('<feed/>', { headers });
+        Object.defineProperty(res, 'url', { value: `https://web.readest.com${url}` });
+        return res;
+      });
+      vi.stubGlobal('fetch', fetchSpy);
+      const { fetchWithAuth } = await import('@/app/opds/utils/opdsReq');
+      const { resolveURL } = await import('@/app/opds/utils/opdsUtils');
+
+      const res = await fetchWithAuth('https://x.org/opds', '', '', true);
+
+      expect(resolveURL('search', res.url)).toBe(`https://x.org${expected}`);
     });
   });
 
@@ -384,6 +464,54 @@ describe('opdsReq', () => {
       const init = tauriFetchMock.mock.calls[0]![1] as RequestInit;
       const headers = init.headers as Record<string, string>;
       expect(headers['Origin']).toBe('');
+    });
+
+    it('lets the caller cut the HEAD probe off, but only while it runs', async () => {
+      const probe = (signal: AbortSignal) =>
+        probeAuth('https://opds.example.com/feed', 'alice', 's3cret', false, {}, false, signal);
+      const fetchSignal = () => (tauriFetchMock.mock.lastCall![1] as RequestInit).signal!;
+
+      const running = new AbortController();
+      tauriFetchMock.mockImplementationOnce(
+        (_url, { signal }) =>
+          new Promise((_, reject) => signal.addEventListener('abort', () => reject('cancelled'))),
+      );
+      const cutOff = probe(running.signal);
+      running.abort();
+      await expect(cutOff).rejects.toBe('cancelled');
+
+      // The HTTP plugin keeps listening after a request is done, and cancelling
+      // it then rejects where nobody can catch it.
+      const finished = new AbortController();
+      tauriFetchMock.mockResolvedValue(makeResponse({ status: 200 }));
+      await probe(finished.signal);
+      finished.abort();
+      expect(fetchSignal().aborted).toBe(false);
+
+      tauriFetchMock.mockClear();
+      await expect(probe(finished.signal)).rejects.toThrow();
+      expect(tauriFetchMock).not.toHaveBeenCalled();
+    });
+
+    it('verifies TLS certificates unless the catalog allows self-signed ones', async () => {
+      tauriFetchMock.mockResolvedValue(makeResponse({ status: 200, body: '<feed/>' }));
+      const url = 'https://opds.example.com/feed';
+
+      await fetchWithAuth(url, 'alice', 's3cret', false);
+      await probeAuth(url, 'alice', 's3cret', false);
+      for (const call of tauriFetchMock.mock.calls) {
+        expect(call[1]).not.toHaveProperty('danger');
+      }
+
+      tauriFetchMock.mockClear();
+      await fetchWithAuth(url, 'alice', 's3cret', false, {}, {}, true);
+      await probeAuth(url, 'alice', 's3cret', false, {}, true);
+      expect(tauriFetchMock).toHaveBeenCalledTimes(2);
+      for (const call of tauriFetchMock.mock.calls) {
+        expect(call[1]).toMatchObject({
+          danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true },
+        });
+      }
     });
   });
 });

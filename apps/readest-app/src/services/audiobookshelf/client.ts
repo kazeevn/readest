@@ -1,6 +1,7 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { isTauriAppPlatform } from '@/services/environment';
 import { runWithConcurrency } from '@/utils/concurrency';
+import { allowsSelfSignedCert, tlsFetch } from '@/utils/tls';
 import type {
   ABSLibrary,
   ABSLibraryItem,
@@ -12,6 +13,18 @@ import type {
 const PAGE_SIZE = 100;
 const EXPANDED_ITEM_CONCURRENCY = 8;
 const ABS_DEVICE_ID_KEY = 'readest-abs-device-id';
+
+/**
+ * A minified list item lacks what only the expanded item has: an audio-less
+ * book's primary `ebookFile`, and the series list behind a joined
+ * `seriesName` ("A, B #2"), which can't be split when a series has a comma in
+ * its name or no sequence.
+ */
+const needsExpandedItem = (item: ABSLibraryItem): boolean =>
+  item.mediaType === 'book' &&
+  (((item.media.numAudioFiles ?? item.media.numTracks ?? item.media.tracks?.length ?? 0) === 0 &&
+    !item.media.ebookFile) ||
+    !!item.media.metadata.seriesName?.includes(', '));
 
 /**
  * tauri-plugin-http appends the webview origin (`tauri://localhost`, or
@@ -93,17 +106,26 @@ export interface ABSRequestOptions {
 
 /**
  * Platform fetch carrying the transport options every ABS request needs: the
- * tauri http client on native (LAN servers, self-signed certs accepted) with
- * the Origin header suppressed, `window.fetch` on the web.
+ * tauri http client on native (LAN servers, self-signed certs accepted when
+ * the server allows them) with the Origin header suppressed, `window.fetch` on
+ * the web.
  */
-export const absFetch = (url: string, init: ABSRequestOptions = {}): Promise<Response> => {
+export const absFetch = (
+  server: ABSServer,
+  url: string,
+  init: ABSRequestOptions = {},
+): Promise<Response> => {
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
-  return fetch(url, {
-    method: init.method ?? 'GET',
-    headers: withOriginSuppressed(init.headers ?? {}),
-    body: init.body,
-    danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true },
-  });
+  return tlsFetch(
+    fetch,
+    url,
+    {
+      method: init.method ?? 'GET',
+      headers: withOriginSuppressed(init.headers ?? {}),
+      body: init.body,
+    },
+    allowsSelfSignedCert(server),
+  );
 };
 
 /** Fields accepted by PATCH /api/me/progress/:libraryItemId; ABS merges what is sent. */
@@ -166,8 +188,13 @@ export class ABSClient {
     this.#onTokensUpdated = callbacks.onTokensUpdated;
   }
 
+  /** Whether this server accepts a self-signed certificate (see `allowsSelfSignedCert`). */
+  get allowSelfSignedCert(): boolean {
+    return allowsSelfSignedCert(this.#server);
+  }
+
   async #fetch(path: string, init: ABSRequestOptions = {}): Promise<Response> {
-    return absFetch(`${this.#base}${path}`, {
+    return absFetch(this.#server, `${this.#base}${path}`, {
       method: init.method,
       headers: {
         Accept: 'application/json',
@@ -180,8 +207,18 @@ export class ABSClient {
     });
   }
 
-  /** #fetch, retrying once on 401 after a token refresh / re-login. */
+  /** #send, parsing the JSON the server answers with. */
   async #request<T>(path: string, init: ABSRequestOptions = {}): Promise<T> {
+    const text = await this.#send(path, init);
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
+
+  /**
+   * #fetch, retrying once on 401 after a token refresh / re-login, to the text
+   * of the answer. Writes call this directly: the server answers them with a
+   * plain "OK" (Express's sendStatus), which is not JSON.
+   */
+  async #send(path: string, init: ABSRequestOptions = {}): Promise<string> {
     let res = await this.#fetch(path, init);
     if (res.status === 401) {
       await this.refreshOrRelogin();
@@ -193,8 +230,7 @@ export class ABSClient {
     if (!res.ok) {
       throw new ABSRequestError(res.status, path);
     }
-    const text = await res.text();
-    return (text ? JSON.parse(text) : undefined) as T;
+    return res.text();
   }
 
   /**
@@ -294,15 +330,17 @@ export class ABSClient {
         `/api/libraries/${libraryId}/items?limit=${PAGE_SIZE}&page=${page}`,
       );
       items.push(...data.results);
-      if (data.results.length === 0 || items.length >= data.total) break;
+      if (items.length >= data.total) break;
+      // Taken as the whole library, a partial list would remove the rest from the shelf.
+      if (data.results.length === 0) {
+        throw new Error(
+          `Audiobookshelf library ${libraryId} returned empty page ${page} (${items.length}/${data.total})`,
+        );
+      }
       page += 1;
     }
     const results = await runWithConcurrency(items, EXPANDED_ITEM_CONCURRENCY, async (item) =>
-      item.mediaType === 'book' &&
-      (item.media.numAudioFiles ?? item.media.numTracks ?? item.media.tracks?.length ?? 0) === 0 &&
-      !item.media.ebookFile
-        ? this.getItemExpanded(item.id)
-        : item,
+      needsExpandedItem(item) ? this.getItemExpanded(item.id) : item,
     );
     return results.map((outcome) => {
       if ('error' in outcome) throw outcome.error;
@@ -342,21 +380,22 @@ export class ABSClient {
     sessionId: string,
     payload: { currentTime: number; timeListened: number; duration: number },
   ): Promise<void> {
-    await this.#request<void>(`/api/session/${sessionId}/sync`, {
+    await this.#send(`/api/session/${sessionId}/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   }
 
+  /** Without a payload, Audiobookshelf closes the session and leaves the progress alone. */
   async closeSession(
     sessionId: string,
-    payload: { currentTime: number; timeListened: number; duration: number },
+    payload?: { currentTime: number; timeListened: number; duration: number },
   ): Promise<void> {
-    await this.#request<void>(`/api/session/${sessionId}/close`, {
+    await this.#send(`/api/session/${sessionId}/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(payload ?? {}),
     });
   }
 
@@ -367,7 +406,7 @@ export class ABSClient {
    * and ABS merges whichever fields are present into the existing record.
    */
   async patchProgress(libraryItemId: string, payload: ABSProgressPatch): Promise<void> {
-    await this.#request<void>(`/api/me/progress/${libraryItemId}`, {
+    await this.#send(`/api/me/progress/${libraryItemId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

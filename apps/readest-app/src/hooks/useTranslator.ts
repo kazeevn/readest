@@ -7,7 +7,18 @@ import {
   isTranslatorAvailable,
   TranslatorName,
 } from '@/services/translators';
-import { getFromCache, storeInCache, UseTranslatorOptions } from '@/services/translators';
+import {
+  getCacheKey,
+  getFromCache,
+  storeInCache,
+  UseTranslatorOptions,
+} from '@/services/translators';
+import {
+  flushBookTranslations,
+  holdBookTranslations,
+  openBookTranslations,
+  releaseBookTranslations,
+} from '@/services/translators/bookSync';
 import { polish, preprocess } from '@/services/translators';
 import { eventDispatcher } from '@/utils/event';
 import { getLocale } from '@/utils/misc';
@@ -20,6 +31,9 @@ import { isCustomTranslatorName } from '@/services/translators/custom';
 import { isCustomTranslatorAllowed } from '@/utils/access';
 import { useTranslation } from './useTranslation';
 
+// A translation popup remounts for every lookup. Warn once per session.
+let cacheWarningShown = false;
+
 export function useTranslator({
   provider = 'deepl',
   sourceLang = 'AUTO',
@@ -29,6 +43,7 @@ export function useTranslator({
   promptId,
   bookTitle,
   bookAuthor,
+  bookHash,
 }: UseTranslatorOptions = {}) {
   const _ = useTranslation();
   const { token } = useAuth();
@@ -47,6 +62,19 @@ export function useTranslator({
   useEffect(() => {
     setLoading(false);
   }, [provider, sourceLang, targetLang]);
+
+  useEffect(() => {
+    if (!bookHash) return;
+    holdBookTranslations(bookHash);
+    const flushWhenHidden = () => {
+      if (document.visibilityState === 'hidden') void flushBookTranslations(bookHash);
+    };
+    document.addEventListener('visibilitychange', flushWhenHidden);
+    return () => {
+      document.removeEventListener('visibilitychange', flushWhenHidden);
+      void releaseBookTranslations(bookHash);
+    };
+  }, [bookHash]);
 
   useEffect(() => {
     const hasPremium = isCustomTranslatorAllowed(token);
@@ -82,6 +110,28 @@ export function useTranslator({
 
       const textsNeedingTranslation: string[] = [];
       const indicesNeedingTranslation: number[] = [];
+      const book = bookHash
+        ? openBookTranslations(await envConfig.getAppService(), bookHash)
+        : undefined;
+      const keyOf = (text: string) =>
+        getCacheKey(text, sourceLanguage, targetLanguage, cacheProvider);
+
+      const cacheTranslation = async (text: string, translation: string) => {
+        const saved = await storeInCache(
+          text,
+          translation,
+          sourceLanguage,
+          targetLanguage,
+          cacheProvider,
+        );
+        if (saved === false && !cacheWarningShown) {
+          cacheWarningShown = true;
+          eventDispatcher.dispatch('toast', {
+            message: _('Could not save translations to the local cache.'),
+            type: 'warning',
+          });
+        }
+      };
 
       await Promise.all(
         textsToTranslate.map(async (text, index) => {
@@ -93,7 +143,16 @@ export function useTranslator({
             targetLanguage,
             cacheProvider,
           );
-          if (cachedTranslation) return;
+          if (cachedTranslation) {
+            book?.add(keyOf(text), cachedTranslation);
+            return;
+          }
+          // Translated on another device: kept in the cache like any other.
+          const synced = await book?.get(keyOf(text));
+          if (synced) {
+            await cacheTranslation(text, synced);
+            return;
+          }
 
           textsNeedingTranslation.push(text);
           indicesNeedingTranslation.push(index);
@@ -130,13 +189,8 @@ export function useTranslator({
 
         await Promise.all(
           textsNeedingTranslation.map(async (text, index) => {
-            return storeInCache(
-              text,
-              translatedTexts[index] || '',
-              sourceLanguage,
-              targetLanguage,
-              cacheProvider,
-            );
+            book?.add(keyOf(text), translatedTexts[index] || '');
+            return cacheTranslation(text, translatedTexts[index] || '');
           }),
         );
 
@@ -194,7 +248,18 @@ export function useTranslator({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedProvider, sourceLang, targetLang, translators, token, promptId, bookTitle, bookAuthor],
+    [
+      selectedProvider,
+      sourceLang,
+      targetLang,
+      translators,
+      token,
+      promptId,
+      bookTitle,
+      bookAuthor,
+      bookHash,
+      envConfig,
+    ],
   );
 
   return {

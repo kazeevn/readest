@@ -9,7 +9,7 @@ import { useReaderStore } from '@/store/readerStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { DOUBLE_CLICK_INTERVAL_THRESHOLD_MS } from '@/services/constants';
-import { setSelectionSuppressed } from '@/utils/bridge';
+import { holdSystemSelectionMenuOff } from '@/hooks/useSystemSelectionMenu';
 import { eventDispatcher } from '@/utils/event';
 import {
   getParagraphActionForKey,
@@ -18,13 +18,14 @@ import {
   ParagraphPresentation,
 } from '@/utils/paragraphPresentation';
 import { getTextSubRange, rangeTextExcludingInert } from '@/services/tts/wordHighlight';
-import { getIndexFromCfi } from '@/utils/cfi';
+import { getSectionIndex } from '@/utils/cfi';
 import { isRangeLike } from '@/utils/range';
 import { getHighlightColorHex } from '../../utils/annotatorUtil';
 import { getBaseFontFamily } from '@/utils/style';
 import { loadShortcuts } from '@/helpers/shortcuts';
 import { matchesShortcut } from '@/utils/shortcutKeys';
 import TTSFollowIndicator, { TtsSyncStatus } from '../tts/TTSFollowIndicator';
+import { sanitizeBookFragment } from '@/services/transformers/sanitizer';
 import { buildTtsHighlightCssText } from './paragraphTts';
 import {
   getRangeOffsetsInParagraph,
@@ -82,7 +83,7 @@ const AnimatedParagraph: React.FC<{
   // would rebuild the clone's DOM on every render — throwing away a selection
   // made in it (#6200) and the ranges the TTS highlight holds. One object per
   // paragraph keeps the DOM until the paragraph itself changes.
-  const innerHtml = useMemo(() => ({ __html: html }), [html]);
+  const innerHtml = useMemo(() => ({ __html: sanitizeBookFragment(html) }), [html]);
 
   useEffect(() => {
     setIsReady(false);
@@ -207,7 +208,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
   const reportedRangeRef = useRef<Range | null>(null);
   // Whether the annotator holds a selection of ours that has not been cleared.
   const selectionActiveRef = useRef(false);
-  const menuSuppressedRef = useRef(false);
+  const menuHolder = useRef({}).current;
   const pendingTapRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -327,11 +328,9 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
   // while its text is selected (useTextSelector), and so does the clone.
   const syncNativeSelectionMenu = useCallback(
     (suppressed: boolean) => {
-      if (!appService?.isAndroidApp || menuSuppressedRef.current === suppressed) return;
-      menuSuppressedRef.current = suppressed;
-      setSelectionSuppressed({ target: 'menu', suppressed }).catch(() => {});
+      if (appService?.isAndroidApp) holdSystemSelectionMenuOff(menuHolder, suppressed);
     },
-    [appService?.isAndroidApp],
+    [appService?.isAndroidApp, menuHolder],
   );
 
   const clearReportedSelection = useCallback(() => {
@@ -528,6 +527,8 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      // A touchpad pinch.
+      if (e.ctrlKey) return;
 
       const now = Date.now();
       if (now - lastScrollTime.current < 150) return;
@@ -540,8 +541,9 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
       }
     };
 
-    window.addEventListener('wheel', handleWheel, { passive: false, capture: true });
-    return () => window.removeEventListener('wheel', handleWheel, true);
+    const overlay = containerRef.current;
+    overlay?.addEventListener('wheel', handleWheel, { passive: false });
+    return () => overlay?.removeEventListener('wheel', handleWheel);
   }, [isVisible, bookKey]);
 
   // Watch the document selection while the overlay is up (#6200). A settled
@@ -654,7 +656,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
     const groups = new Map<string, { css: string; ranges: Range[] }>();
     for (const note of booknotes) {
       if (note.type !== 'annotation' || note.deletedAt || !note.style || !note.color) continue;
-      if (getIndexFromCfi(note.cfi) !== index) continue;
+      if (getSectionIndex(view?.book, note.cfi) !== index) continue;
       const offsets: { start: number; end: number }[] = [];
       try {
         const anchor = view.resolveCFI(note.cfi)?.anchor(doc);
@@ -702,6 +704,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
 
   const handleTouchStart = useCallback(
     (e: React.TouchEvent) => {
+      if (viewSettings?.disableSwipe) return;
       // A finger on a selected paragraph is dragging the selection, not swiping.
       if (getCloneSelection()) return;
       const touchStartY = e.touches[0]?.clientY ?? 0;
@@ -864,16 +867,18 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
             ? 'right'
             : null;
 
-      const action = zone
-        ? getParagraphActionForZone(zone, activePresentation ?? viewSettings)
-        : null;
+      const action =
+        zone && !viewSettings?.disableClick
+          ? getParagraphActionForZone(zone, activePresentation ?? viewSettings)
+          : null;
       const act = () => {
         if (action === 'prev') {
           eventDispatcher.dispatch('paragraph-prev', { bookKey });
         } else if (action === 'next') {
           eventDispatcher.dispatch('paragraph-next', { bookKey });
         } else {
-          // A tap in the neutral center zone reveals the controls so the exit
+          // A tap in the neutral center zone, or anywhere while Click to Paginate
+          // is off, reveals the controls so the exit
           // button stays reachable on touch after the bar has auto-hidden.
           eventDispatcher.dispatch('paragraph-show-controls', { bookKey });
         }
@@ -920,6 +925,8 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
       role='dialog'
       aria-modal='true'
       aria-label='Paragraph reading mode'
+      data-reading-surface='paragraph'
+      data-book-key={bookKey}
       tabIndex={-1}
       className={clsx(
         'fixed inset-0 z-40',

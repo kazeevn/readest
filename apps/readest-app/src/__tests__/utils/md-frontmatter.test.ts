@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { frontmatterToMetadata, parseFrontmatter } from '@/utils/mdFrontmatter';
 
@@ -52,6 +53,15 @@ describe('parseFrontmatter', () => {
     const { fields } = fm('title: A  # the title\ncover: http://h/i.jpg#frag');
     expect(fields['title']).toBe('A');
     expect(fields['cover']).toBe('http://h/i.jpg#frag');
+  });
+
+  it('keeps hashes inside quotes when a comment follows the closing quote', () => {
+    const { fields } = fm(
+      `title: "Volume #2" # "source"\ncover: 'https://example.org/book.jpg' # source`,
+    );
+    const { metadata } = frontmatterToMetadata(fields);
+    expect(metadata.title).toBe('Volume #2');
+    expect(metadata.coverImageUrl).toBe('https://example.org/book.jpg');
   });
 
   it('strips only matched surrounding quotes', () => {

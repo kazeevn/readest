@@ -41,11 +41,14 @@ msgstr "已下載 %2 本中的 %1 本（略過 %3 本）。"
 msgid "Downloaded %1 of %2."
 msgstr "已下載 %2 本中的 %1 本。"
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "請先在檔案管理員中設定主資料夾以啟用下載。"
-
 msgid "No books to download."
 msgstr "沒有可下載的書籍。"
+
+msgid "Pick a folder for downloaded books"
+msgstr "選擇下載書籍的資料夾"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "請先在檔案管理員中設定主資料夾以啟用下載。"
 
 msgid "Library view"
 msgstr "書庫檢視"
@@ -95,6 +98,15 @@ msgstr "遞減"
 msgid "Ascending"
 msgstr "遞增"
 
+msgid "Download to"
+msgstr "下載到"
+
+msgid "Download folder"
+msgstr "下載資料夾"
+
+msgid "Ask each time"
+msgstr "每次詢問"
+
 msgid "Actions"
 msgstr "動作"
 
@@ -112,9 +124,6 @@ msgstr "重新掃描書庫"
 
 msgid "Download folder…"
 msgstr "下載資料夾…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "選擇下載書籍的資料夾"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "登入 Readest 以開啟書庫"
@@ -184,6 +193,12 @@ msgstr "從雲端和裝置移除這本書？"
 
 msgid "Remove"
 msgstr "移除"
+
+msgid "Remove from Library, Keep File"
+msgstr "從書庫移除,保留檔案"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "要從書庫和雲端移除這本書嗎?檔案會保留在此裝置上。"
 
 msgid "Remove from Cloud Only"
 msgstr "僅從雲端移除"
@@ -287,14 +302,14 @@ msgstr "沒有開啟的書籍"
 msgid "Uploaded to Readest:"
 msgstr "已上傳到 Readest："
 
+msgid "Auto sync"
+msgstr "自動同步"
+
 msgid "Log in Readest Account"
 msgstr "登入 Readest 帳戶"
 
 msgid "Log out as %1"
 msgstr "登出（%1）"
-
-msgid "Auto sync"
-msgstr "自動同步"
 
 msgid "Readest library"
 msgstr "Readest 書庫"
@@ -349,6 +364,9 @@ msgstr "書籍指紋"
 
 msgid "Identifiers"
 msgstr "識別碼"
+
+msgid "File Name"
+msgstr "文件名"
 
 msgid "Last Synced"
 msgstr "上次同步"
@@ -524,17 +542,26 @@ msgstr "登入"
 msgid "Please enter both email and password"
 msgstr "請輸入電子郵件和密碼"
 
+msgid "Sign in with a code"
+msgstr "使用驗證碼登入"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "請先設定 Supabase URL 和 API 金鑰"
 
 msgid "Logging in..."
 msgstr "正在登入…"
 
+msgid "Login failed: %1"
+msgstr "登入失敗：%1"
+
 msgid "Successfully logged in to Readest"
 msgstr "已成功登入 Readest"
 
-msgid "Login failed: %1"
-msgstr "登入失敗：%1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "請用已登入 Readest 的手機掃描 QR 碼，或開啟 %1 並輸入以下驗證碼：\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "驗證碼已過期，請再試一次。"
 
 msgid "Logged out from Readest"
 msgstr "已登出 Readest"

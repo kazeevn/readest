@@ -5,7 +5,9 @@ import { parseSSMLMarks } from '@/utils/ssml';
 import { TTSGranularity, TTSMark, TTSVoice, TTSVoicesGroup } from './types';
 import { WEB_SPEECH_BLACKLISTED_VOICES } from './TTSData';
 import { TTSController } from './TTSController';
+import { getSpokenText } from './spokenText';
 import { TTSUtils } from './TTSUtils';
+import { offersVoice } from './voiceGroups';
 
 interface TTSBoundaryEvent {
   type: 'boundary' | 'end' | 'error';
@@ -23,6 +25,7 @@ async function* speakWithMarks(
   getRate: () => number,
   getPitch: () => number,
   getVoice: (lang: string) => Promise<SpeechSynthesisVoice | null>,
+  getRoleVoice: (mark: TTSMark) => Promise<SpeechSynthesisVoice | null>,
   setCurrentVoice: (voiceId: string) => void,
   setSpeakingLang: (lang: string) => void,
   dispatchSpeakMark: (mark: TTSMark) => void,
@@ -30,15 +33,15 @@ async function* speakWithMarks(
   const { marks } = parseSSMLMarks(ssml, primaryLang);
   const synth = window.speechSynthesis;
   const utterance = new SpeechSynthesisUtterance();
-  for (const mark of marks) {
+  for (const [i, mark] of marks.entries()) {
     const { language: voiceLang } = mark;
     dispatchSpeakMark(mark);
-    utterance.text = mark.text;
+    utterance.text = getSpokenText(mark.text, voiceLang)?.text ?? mark.text;
     utterance.rate = getRate();
     utterance.pitch = getPitch();
     const voice = await getVoice(voiceLang);
     if (voice) {
-      utterance.voice = voice;
+      utterance.voice = (await getRoleVoice(mark)) ?? voice;
       setCurrentVoice(voice.voiceURI);
     }
     if (voiceLang) {
@@ -65,6 +68,8 @@ async function* speakWithMarks(
       synth.speak(utterance);
     });
 
+    // The sentence goes on in its next part.
+    if (result.type === 'end' && marks[i + 1]?.name === mark.name) continue;
     yield result;
     if (result.type === 'error') {
       break;
@@ -80,6 +85,8 @@ type WebSpeechVoice = SpeechSynthesisVoice & {
 // Chrome populates it asynchronously on first call, so some wait is required;
 // a platform with no voices at all never fires the event.
 const WEB_SPEECH_VOICES_TIMEOUT_MS = 2000;
+
+const voiceLang = (voice: SpeechSynthesisVoice) => TTSUtils.normalizeVoiceLang(voice.lang);
 
 export class WebSpeechClient implements TTSClient {
   name = 'web-speech';
@@ -171,6 +178,10 @@ export class WebSpeechClient implements TTSClient {
       () => this.#rate,
       () => this.#pitch,
       this.getWebSpeechVoiceFromLang,
+      async ({ voice, language }) =>
+        voice && offersVoice(await this.getVoices(language), voice)
+          ? (this.#voices.find((v) => v.id === voice) ?? null)
+          : null,
       (voiceId) => (this.#currentVoiceId = voiceId),
       (lang) => (this.#speakingLang = lang),
       (mark) => this.controller?.dispatchSpeakMark(mark),
@@ -234,7 +245,7 @@ export class WebSpeechClient implements TTSClient {
       return {
         id: voice.id,
         name: voice.name,
-        lang: voice.lang,
+        lang: voiceLang(voice),
         disabled: !this.initialized,
       } as TTSVoice;
     });
@@ -254,7 +265,7 @@ export class WebSpeechClient implements TTSClient {
     // whose sections mix region variants (e.g. en-US front matter and en-GB
     // body text); the requested locale's voices sort first. See #4033.
     const filteredVoices = this.#voices
-      .filter((voice) => isSameLang(voice.lang, lang))
+      .filter((voice) => isSameLang(voiceLang(voice), lang))
       .filter(isNotBlacklisted);
     const availableVoiceIds = new Set(filteredVoices.map((voice) => voice.voiceURI));
     const seenIds = new Set<string>();
@@ -274,7 +285,7 @@ export class WebSpeechClient implements TTSClient {
           ({
             id: voice.voiceURI,
             name: voice.name,
-            lang: voice.lang,
+            lang: voiceLang(voice),
           }) as TTSVoice,
       )
       .filter((voice) => {
@@ -291,6 +302,7 @@ export class WebSpeechClient implements TTSClient {
     const voicesGroup: TTSVoicesGroup = {
       id: 'web-speech-api',
       name: 'Web TTS',
+      engine: this.name,
       voices: voices.sort(TTSUtils.sortVoicesPreferLocaleFunc(locale)),
       disabled: !this.initialized || voices.length === 0,
     };

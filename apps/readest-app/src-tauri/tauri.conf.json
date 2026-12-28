@@ -20,7 +20,7 @@
         "img-src": "'self' blob: data: asset: http://asset.localhost https://* https://*:* http://* http://*:*",
         "media-src": "'self' blob: data: asset: http://asset.localhost https://* https://*:* http://* http://*:*",
         "style-src": "'self' 'unsafe-inline' blob: asset: http://asset.localhost https://cdn.jsdelivr.net https://fonts.googleapis.com https://cdnjs.cloudflare.com https://storage.readest.com",
-        "font-src": "'self' blob: data: asset: http://asset.localhost tauri: https://db.onlinewebfonts.com https://cdn.jsdelivr.net https://fonts.gstatic.com https://cdnjs.cloudflare.com  https://storage.readest.com",
+        "font-src": "'self' blob: data: asset: http://asset.localhost fontpreview: http://fontpreview.localhost tauri: https://db.onlinewebfonts.com https://cdn.jsdelivr.net https://fonts.gstatic.com https://cdnjs.cloudflare.com  https://storage.readest.com",
         "frame-src": "'self' blob: asset: http://asset.localhost https://*.stripe.com",
         "script-src": "'self' 'unsafe-inline' 'unsafe-eval' data: blob: asset: http://asset.localhost https://*.sentry.io https://*.posthog.com  https://*.stripe.com"
       },
@@ -66,6 +66,7 @@
     },
     "linux": {
       "deb": {
+        "desktopTemplate": "linux/readest.desktop",
         "section": "text",
         "depends": [
           "libgtk-3-0",
@@ -77,6 +78,7 @@
         ]
       },
       "rpm": {
+        "desktopTemplate": "linux/readest.desktop",
         "depends": [
           "libgtk-3.so.0()(64bit)",
           "libnss3.so()(64bit)",
@@ -181,6 +183,15 @@
         "mimeType": "text/markdown",
         "role": "Viewer",
         "rank": "Alternate"
+      },
+      {
+        "name": "Readest Book Package",
+        "ext": ["rbooks"],
+        "contentTypes": ["com.readest.books"],
+        "description": "Readest Book Package",
+        "mimeType": "application/x-readest-books",
+        "role": "Viewer",
+        "rank": "Owner"
       }
     ],
     "createUpdaterArtifacts": true
@@ -211,6 +222,10 @@
           "name": "file4",
           "index": 4,
           "takesValue": true
+        },
+        {
+          "name": "autostart",
+          "description": "Launched at Windows sign-in"
         }
       ]
     },
@@ -230,6 +245,10 @@
           "appLink": false
         },
         {
+          "scheme": ["readest-dropbox"],
+          "appLink": false
+        },
+        {
           "scheme": ["com.googleusercontent.apps.209390247301-ctpmep68ppfa56r1b8tr35e4qi4p60kq"],
           "appLink": false
         }
@@ -238,6 +257,8 @@
         "schemes": [
           "readest",
           "readest-onedrive",
+          "readest-dropbox",
+          "opds",
           "com.googleusercontent.apps.209390247301-ctpmep68ppfa56r1b8tr35e4qi4p60kq"
         ]
       }
@@ -251,7 +272,45 @@
     },
     "webview-upgrade": {
       "minUpgradeMajor": 121,
-      "minSupportedMajor": 111
+      "minSupportedMajor": 111,
+      "downloads": [
+        {
+          "abi": "arm64-v8a",
+          "minSdk": 29,
+          "version": "159.0.8154.80",
+          "url": "https://cdn.readest.com/webview/159.0.8154.80/arm64-v8a.zip",
+          "size": 80468474,
+          "unpackedSize": 179314471,
+          "sha256": "e2809fdb8763da328041c75c37b922b81e4d834cd1f1e52c12dcd872edb650d5"
+        },
+        {
+          "abi": "arm64-v8a",
+          "minSdk": 26,
+          "version": "138.0.7204.63",
+          "url": "https://cdn.readest.com/webview/138.0.7204.63/arm64-v8a.zip",
+          "size": 74755474,
+          "unpackedSize": 166384650,
+          "sha256": "fac234b09e9bd1b8cc4e59822c7ffd91d0f2a91fc5f1142dc79dfb5740d38616"
+        },
+        {
+          "abi": "armeabi-v7a",
+          "minSdk": 29,
+          "version": "159.0.8154.80",
+          "url": "https://cdn.readest.com/webview/159.0.8154.80/armeabi-v7a.zip",
+          "size": 55881845,
+          "unpackedSize": 98126541,
+          "sha256": "14469b410866cb06cdbe88934730c9ab617313e16e41cae1250ef2f1ba84907f"
+        },
+        {
+          "abi": "armeabi-v7a",
+          "minSdk": 26,
+          "version": "138.0.7204.63",
+          "url": "https://cdn.readest.com/webview/138.0.7204.63/armeabi-v7a.zip",
+          "size": 50597855,
+          "unpackedSize": 90216141,
+          "sha256": "ce1e6c59cf207782c4882e5ebb1df2b6ce8e402a63527a3d1fbe2142a06661da"
+        }
+      ]
     }
   }
 }

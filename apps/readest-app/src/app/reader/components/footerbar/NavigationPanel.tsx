@@ -5,9 +5,10 @@ import { RiArrowGoBackLine, RiArrowGoForwardLine } from 'react-icons/ri';
 import { RiArrowLeftDoubleLine, RiArrowRightDoubleLine } from 'react-icons/ri';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
+import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
 import { useTranslation } from '@/hooks/useTranslation';
 import { NavigationHandlers } from './types';
-import { getNavigationIcon } from './utils';
+import { ANDROID_BOTTOM_INSET, getNavigationIcon } from './utils';
 import Button from '@/components/Button';
 import Slider from '@/components/Slider';
 import PageJumpInput from './PageJumpInput';
@@ -38,24 +39,40 @@ export const NavigationPanel: React.FC<NavigationPanelProps> = ({
 }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
-  const { getView, getViewSettings } = useReaderStore();
+  const getView = useReaderStore((s) => s.getView);
+  const getProgress = useReaderStore((s) => s.getProgress);
+  const getViewSettings = useReaderStore((s) => s.getViewSettings);
+  useBookViewState(bookKey);
   const view = getView(bookKey);
+  const progress = getProgress(bookKey);
   const viewSettings = getViewSettings(bookKey);
 
   const [progressValue, setProgressValue] = React.useState(
     progressValid ? progressFraction * 100 : 0,
   );
 
+  // The panel is invisible until its tab opens, so it follows the reading
+  // position only while open, and during render: a closed slider that moved on
+  // every page turn changed the page in two extra commits, which on e-ink is a
+  // screen refresh that shows nothing. Opening it catches up in the same render.
+  const [shownFraction, setShownFraction] = React.useState<number | null>(null);
+  if (actionTab === 'progress' && progressValid && progressFraction !== shownFraction) {
+    setShownFraction(progressFraction);
+    setProgressValue(progressFraction * 100);
+  }
+
+  // The page label previews the slider while it is dragged, until the reader
+  // relocates and reports the real page.
+  const [previewFraction, setPreviewFraction] = React.useState<number | null>(null);
   useEffect(() => {
-    if (progressValid) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setProgressValue(progressFraction * 100);
-    }
-  }, [progressValid, progressFraction]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setPreviewFraction(null);
+  }, [progress]);
 
   const handleProgressChange = useCallback(
     (value: number) => {
       setProgressValue(value);
+      setPreviewFraction(value / 100);
       navigationHandlers.onProgressChange(value);
     },
     [navigationHandlers],
@@ -76,18 +93,22 @@ export const NavigationPanel: React.FC<NavigationPanelProps> = ({
 
   return (
     <div
+      dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
       className={classes}
       style={{
-        bottom: appService?.isAndroidApp
-          ? `calc(env(safe-area-inset-bottom) + 64px)`
-          : bottomOffset,
+        bottom: appService?.isAndroidApp ? `calc(${ANDROID_BOTTOM_INSET} + 64px)` : bottomOffset,
         ...insetStyle,
       }}
     >
       <div className='flex w-full flex-col items-center gap-y-4'>
         {progressValid && (
           <div className='eink-bordered bg-base-100 rounded-full px-2 py-1'>
-            <PageJumpInput bookKey={bookKey} showFraction className='text-base' />
+            <PageJumpInput
+              bookKey={bookKey}
+              showFraction
+              previewFraction={previewFraction}
+              className='text-base'
+            />
           </div>
         )}
         <div className='flex w-full items-center justify-between gap-x-6'>

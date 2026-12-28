@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { isSafeObjectKeyName } from '@/utils/object';
 
@@ -34,6 +35,16 @@ describe('isSafeObjectKeyName', () => {
     expect(isSafeObjectKeyName('a\0b')).toBe(false);
     expect(isSafeObjectKeyName('a//b')).toBe(false);
     expect(isSafeObjectKeyName('a/')).toBe(false);
+  });
+
+  it('rejects control characters', () => {
+    expect(isSafeObjectKeyName('a\tb.epub')).toBe(false);
+    expect(isSafeObjectKeyName('a\x1Fb.epub')).toBe(false);
+  });
+
+  it('accepts punctuation in a file name', () => {
+    expect(isSafeObjectKeyName('What?.ttf')).toBe(true);
+    expect(isSafeObjectKeyName('C#.ttf')).toBe(true);
   });
 
   it('rejects empty / non-string input', () => {

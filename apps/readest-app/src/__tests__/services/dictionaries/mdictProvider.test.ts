@@ -1,5 +1,7 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+import i18n from '@/i18n/i18n';
 import { createMdictProvider } from '@/services/dictionaries/providers/mdictProvider';
 import type { ImportedDictionary } from '@/services/dictionaries/types';
 import type { BaseDir } from '@/types/system';
@@ -78,6 +80,39 @@ describe('mdictProvider', () => {
     const shadowText = getMdictShadow(container).textContent ?? '';
     expect(lightH1 === KNOWN_HEADWORD || shadowText.includes(KNOWN_HEADWORD)).toBe(true);
     expect(shadowText.length).toBeGreaterThan(0);
+  });
+
+  // Words are stored in blocks; this one starts the second of the sample's three (#9825).
+  it('finds the first word of a block', async () => {
+    const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+    const outcome = await provider.lookup('follow through on', {
+      signal: new AbortController().signal,
+      container: document.createElement('div'),
+    });
+    expect(outcome).toMatchObject({ ok: true, headword: 'follow through on' });
+  });
+
+  // These are the last words of the sample's three.
+  it.each([
+    'follow through',
+    'rat',
+    'zoom out',
+  ])('finds the last word of a block: %s', async (word) => {
+    const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+    const container = document.createElement('div');
+    const outcome = await provider.lookup(word, {
+      signal: new AbortController().signal,
+      container,
+    });
+    expect(outcome).toMatchObject({ ok: true, headword: word });
+    // The whole definition, as when all blocks are read at once.
+    const { MDX } = await import('js-mdict');
+    const { definition } = await (await MDX.create(await readMdxFile())).lookup(word);
+    const expected = document.createElement('div');
+    expected.innerHTML = definition!;
+    const body = getMdictShadow(container).querySelector('[data-dict-kind]');
+    expect(body!.textContent).toBe(expected.textContent);
+    expect(expected.textContent!.length).toBeGreaterThan(100);
   });
 
   it('returns empty for an unknown headword', async () => {
@@ -308,10 +343,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<span class='hw'>${word}</span> <a href="sound://test01.mp3">play</a>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<span class='hw'>${word}</span> <a href="sound://test01.mp3">play</a>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     jsmdict.MDD.create = async () =>
       ({
@@ -366,16 +403,19 @@ describe('mdictProvider', () => {
       .spyOn(window.HTMLMediaElement.prototype, 'play')
       .mockResolvedValue(undefined);
     const dispatchSpy = vi.spyOn(eventModule.eventDispatcher, 'dispatch');
+    const t = vi.spyOn(i18n, 't').mockImplementation(((key: string) => `de: ${key}`) as never);
     type FakeMDX = ReturnType<typeof origMDXCreate> extends Promise<infer T> ? T : never;
     type FakeMDD = ReturnType<typeof origMDDCreate> extends Promise<infer T> ? T : never;
     jsmdict.MDX.create = async () =>
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<span class='hw'>${word}</span> <a href="sound://door0001.spx">play</a>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<span class='hw'>${word}</span> <a href="sound://door0001.spx">play</a>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     jsmdict.MDD.create = async () =>
       ({
@@ -406,8 +446,11 @@ describe('mdictProvider', () => {
       expect(toastCall).toBeDefined();
       const payload = toastCall![1] as { type: string; message: string };
       expect(payload.type).toBe('warning');
-      expect(payload.message).toMatch(/outdated format/i);
+      expect(payload.message).toBe(
+        "de: This audio can't play here — the dictionary uses an outdated format. Try one with Opus, MP3, or WAV audio.",
+      );
     } finally {
+      t.mockRestore();
       jsmdict.MDX.create = origMDXCreate;
       jsmdict.MDD.create = origMDDCreate;
       playSpy.mockRestore();
@@ -423,10 +466,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<span>see <a href="entry://timid">timid</a> and <a href="bword://hello%20world">hello world</a></span>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<span>see <a href="entry://timid">timid</a> and <a href="bword://hello%20world">hello world</a></span>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -464,14 +509,16 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition:
-            `<a href="entry://#pos-noun">noun</a>` +
-            `<a href="entry://#pos-verb">verb</a>` +
-            `<div id="pos-noun">noun senses</div>` +
-            `<a name="pos-verb"></a><div>verb senses</div>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition:
+              `<a href="entry://#pos-noun">noun</a>` +
+              `<a href="entry://#pos-verb">verb</a>` +
+              `<div id="pos-noun">noun senses</div>` +
+              `<a name="pos-verb"></a><div>verb senses</div>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     const scrollSpy = vi.fn();
     (Element.prototype as unknown as { scrollIntoView: unknown }).scrollIntoView = scrollSpy;
@@ -516,10 +563,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<a href="#idm140">adjective</a><div id="idm140">adjective senses</div>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<a href="#idm140">adjective</a><div id="idm140">adjective senses</div>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     const scrollSpy = vi.fn();
     (Element.prototype as unknown as { scrollIntoView: unknown }).scrollIntoView = scrollSpy;
@@ -559,10 +608,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<a href="entry://timid#pos-adj">timid</a>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<a href="entry://timid#pos-adj">timid</a>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -609,7 +660,7 @@ describe('mdictProvider', () => {
         ({
           meta: { encrypt: 0 },
           header: {},
-          lookup: async (word: string) => ({ keyText: word, definition }),
+          lookupAll: async (word: string) => [{ keyText: word, definition }],
         }) as unknown as FakeMDX;
       jsmdict.MDD.create = async () => ({ locateBytes: locateMock }) as unknown as FakeMDD;
       try {
@@ -718,10 +769,12 @@ describe('mdictProvider', () => {
         ({
           meta: { encrypt: 0 },
           header: {},
-          lookup: async (word: string) => ({
-            keyText: word,
-            definition: `<a href="sound://missing/hello.mp3">uk</a> <a href="sound://us/hello.mp3">us</a>`,
-          }),
+          lookupAll: async (word: string) => [
+            {
+              keyText: word,
+              definition: `<a href="sound://missing/hello.mp3">uk</a> <a href="sound://us/hello.mp3">us</a>`,
+            },
+          ],
         }) as unknown as FakeMDX;
       jsmdict.MDD.create = async () => ({ locateBytes: locateMock }) as unknown as FakeMDD;
 
@@ -798,10 +851,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<a href="sound://us/hello.wav">play</a>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<a href="sound://us/hello.wav">play</a>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     jsmdict.MDD.create = async () => ({ locateBytes: locateMock }) as unknown as FakeMDD;
 
@@ -847,10 +902,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<link rel="stylesheet" href="mwa.css"><span class="hw">${word}</span>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<link rel="stylesheet" href="mwa.css"><span class="hw">${word}</span>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     const locateMock = vi.fn(async (key: string) => {
       if (key === 'mwa.css') {
@@ -893,10 +950,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<span>${word}</span>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<span>${word}</span>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     const looseCss = '.entry{padding:1em}';
@@ -944,18 +1003,20 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => {
+        lookupAll: async (word: string) => {
           lookupCalls.push(word);
           if (word === 'questions') {
-            return { keyText: 'questions', definition: '@@@LINK=question\n' };
+            return [{ keyText: 'questions', definition: '@@@LINK=question\n' }];
           }
           if (word === 'question') {
-            return {
-              keyText: 'question',
-              definition: '<span class="def">a request for information</span>',
-            };
+            return [
+              {
+                keyText: 'question',
+                definition: '<span class="def">a request for information</span>',
+              },
+            ];
           }
-          return { keyText: word, definition: null };
+          return [];
         },
       }) as unknown as FakeMDX;
 
@@ -979,6 +1040,80 @@ describe('mdictProvider', () => {
     }
   });
 
+  it.each([
+    '@@@LINK=take off\r\n\u0000',
+    '<div>@@@LINK=take off</div>',
+  ])('follows a @@@LINK= redirect to an expression of several words: %j', async (redirect) => {
+    const jsmdict = await import('js-mdict');
+    const origMDXCreate = jsmdict.MDX.create.bind(jsmdict.MDX);
+    type FakeMDX = Awaited<ReturnType<typeof origMDXCreate>>;
+    const entries = new Map([
+      ['took off', redirect],
+      ['take', '<p>to get hold of</p>'],
+      ['take off', '<p>to leave the ground</p>'],
+    ]);
+    jsmdict.MDX.create = async () =>
+      ({
+        meta: { encrypt: 0 },
+        header: {},
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: entries.get(word) ?? null,
+          },
+        ],
+      }) as unknown as FakeMDX;
+
+    try {
+      const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+      const container = document.createElement('div');
+      const outcome = await provider.lookup('took off', {
+        signal: new AbortController().signal,
+        container,
+      });
+      expect(outcome).toMatchObject({ ok: true, headword: 'take off' });
+      expect(getMdictShadow(container).textContent).toContain('to leave the ground');
+    } finally {
+      jsmdict.MDX.create = origMDXCreate;
+    }
+  });
+
+  it('shows every entry of a word, and one that is listed twice only once (#9701)', async () => {
+    const jsmdict = await import('js-mdict');
+    const origMDXCreate = jsmdict.MDX.create.bind(jsmdict.MDX);
+    type FakeMDX = Awaited<ReturnType<typeof origMDXCreate>>;
+    const entries = [
+      { keyText: 'record', definition: '@@@LINK=record_1' },
+      { keyText: 'record', definition: '@@@LINK=record_2' },
+      { keyText: 'record', definition: '<p>to beat a record</p>' },
+      { keyText: 'record', definition: '@@@LINK=record_1' },
+      { keyText: 'record_1', definition: '<p>something written down</p>' },
+      { keyText: 'record_2', definition: '<p>to write down</p>' },
+    ];
+    jsmdict.MDX.create = async () =>
+      ({
+        meta: { encrypt: 0 },
+        header: {},
+        lookupAll: async (word: string) => entries.filter(({ keyText }) => keyText === word),
+      }) as unknown as FakeMDX;
+
+    try {
+      const provider = createMdictProvider({ dict: buildDict(false), fs: makeFs() });
+      const container = document.createElement('div');
+      const outcome = await provider.lookup('record', {
+        signal: new AbortController().signal,
+        container,
+      });
+      expect(outcome).toMatchObject({ ok: true, headword: 'record_1' });
+      const shown = [...container.querySelectorAll('.dict-shadow-host')].map(
+        (host) => host.shadowRoot!.querySelector('[data-dict-kind]')!.textContent,
+      );
+      expect(shown).toEqual(['something written down', 'to write down', 'to beat a record']);
+    } finally {
+      jsmdict.MDX.create = origMDXCreate;
+    }
+  });
+
   it('caps @@@LINK= chains at 5 hops to avoid infinite loops', async () => {
     const jsmdict = await import('js-mdict');
     const origMDXCreate = jsmdict.MDX.create.bind(jsmdict.MDX);
@@ -989,11 +1124,11 @@ describe('mdictProvider', () => {
         meta: { encrypt: 0 },
         header: {},
         // a → b → a → b → ...
-        lookup: async (word: string) => {
+        lookupAll: async (word: string) => {
           lookupCalls.push(word);
-          if (word === 'a') return { keyText: 'a', definition: '@@@LINK=b' };
-          if (word === 'b') return { keyText: 'b', definition: '@@@LINK=a' };
-          return { keyText: word, definition: null };
+          if (word === 'a') return [{ keyText: 'a', definition: '@@@LINK=b' }];
+          if (word === 'b') return [{ keyText: 'b', definition: '@@@LINK=a' }];
+          return [];
         },
       }) as unknown as FakeMDX;
 
@@ -1024,10 +1159,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<a class="play_pron"></a>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<a class="play_pron"></a>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     const locateMock = vi.fn(async (key: string) => {
       if (key === 'sound.png') {
@@ -1091,10 +1228,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<link rel="stylesheet" href="mwa.css"><span>${word}</span>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<link rel="stylesheet" href="mwa.css"><span>${word}</span>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     const cssWithUrl = '.icon{background-image:url("img/spk.png")}';
     const locateMock = vi.fn(async (key: string) => {
@@ -1140,10 +1279,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<h1 class="dict-h1"> ${word} </h1><p>def</p>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<h1 class="dict-h1"> ${word} </h1><p>def</p>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -1175,10 +1316,12 @@ describe('mdictProvider', () => {
         // Many dicts prefix the entry with a non-h1 styled headword (e.g.
         // <h3 class="entry_name">探春</h3>). The shell should still
         // de-duplicate against our auto-prepended h1.
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<h3 class="entry_name">${word}</h3><div>def</div>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<h3 class="entry_name">${word}</h3><div>def</div>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -1207,10 +1350,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<p>def</p>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<p>def</p>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -1236,10 +1381,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<p>def</p>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<p>def</p>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -1274,10 +1421,12 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          definition: `<h1>question (verb)</h1><p>def</p>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            definition: `<h1>question (verb)</h1><p>def</p>`,
+          },
+        ],
       }) as unknown as FakeMDX;
 
     try {
@@ -1304,11 +1453,13 @@ describe('mdictProvider', () => {
       ({
         meta: { encrypt: 0 },
         header: {},
-        lookup: async (word: string) => ({
-          keyText: word,
-          // MW-style absolute-from-root reference inside the MDX HTML.
-          definition: `<div class="art"><img src="/images/door_rev.png"></div>`,
-        }),
+        lookupAll: async (word: string) => [
+          {
+            keyText: word,
+            // MW-style absolute-from-root reference inside the MDX HTML.
+            definition: `<div class="art"><img src="/images/door_rev.png"></div>`,
+          },
+        ],
       }) as unknown as FakeMDX;
     // The MDD only stores it under the leading-slash-stripped key, so the
     // fallback retry must kick in.

@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import semver from 'semver';
 
@@ -574,12 +575,97 @@ describe('resolveNightlyUpdate', () => {
     expect(r).toBeNull();
   });
 
-  test('returns null when both manifests fail to fetch', async () => {
+  test('rejects when both manifests fail to fetch (a failed check, not "no update")', async () => {
     const fetchFn = vi.fn(async () => {
       throw new Error('network');
     });
+    await expect(resolveNightlyUpdate('0.11.4', platformKey, fetchFn as never)).rejects.toThrow(
+      'Failed to fetch update manifests',
+    );
+  });
+
+  test('rejects when both manifests answer with HTTP errors', async () => {
+    const fetchFn = vi.fn(async () => ({ ok: false, json: async () => ({}) }));
+    await expect(resolveNightlyUpdate('0.11.4', platformKey, fetchFn as never)).rejects.toThrow();
+  });
+
+  test('still resolves from the stable manifest when only the nightly fetch fails', async () => {
+    const fetchFn = vi.fn(async (url: string) => {
+      if (url.includes('nightly')) throw new Error('network');
+      return mkRes({ version: '0.11.5', platforms: { [platformKey]: entry } });
+    });
     const r = await resolveNightlyUpdate('0.11.4', platformKey, fetchFn as never);
-    expect(r).toBeNull();
+    expect(r?.version).toBe('0.11.5');
+    expect(r?.endpoint).not.toContain('nightly');
+  });
+});
+
+// Readest Lite on an e-reader: its start script names the device's package.
+describe('checkForAppUpdates on an e-reader', () => {
+  const manifest = (version: string, folder: string) => ({
+    version,
+    platforms: {
+      'linux-x86_64-appimage': { url: `https://dl/${folder}/app.AppImage`, signature: 'other' },
+      kobo: { url: `https://dl/${folder}/Readest_${version}_beta-kobo.zip`, signature: folder },
+    },
+  });
+  const serve = (stable: unknown, nightly: unknown) =>
+    mockTauriFetch.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => (url.includes('/nightly/') ? nightly : stable),
+    }));
+
+  beforeEach(() => {
+    window.__READEST_PACKAGE = 'kobo';
+    mockOsType.mockReturnValue('linux');
+    mockOsArch.mockReturnValue('arm');
+  });
+  afterEach(() => {
+    delete window.__READEST_PACKAGE;
+  });
+
+  test('offers the stable package of the device in the page, and no nightly', async () => {
+    serve(manifest('1.1.0', 'stable'), manifest('1.1.0-2026122706', 'nightly'));
+
+    expect(await checkForAppUpdates(dummyTranslate, false, 'stable')).toBe(true);
+
+    expect(mockCheck).not.toHaveBeenCalled();
+    expect(MockWebviewWindowLastArgs).toEqual([]);
+    expect(mockSetUpdaterWindowVisible).toHaveBeenCalledExactlyOnceWith(
+      true,
+      '1.1.0',
+      '1.0.0',
+      true,
+      expect.objectContaining({
+        platformKey: 'kobo',
+        url: 'https://dl/stable/Readest_1.1.0_beta-kobo.zip',
+        signature: 'stable',
+      }),
+    );
+  });
+
+  test('offers no nightly on the stable channel', async () => {
+    serve(manifest('1.0.0', 'stable'), manifest('1.1.0-2026122706', 'nightly'));
+
+    expect(await checkForAppUpdates(dummyTranslate, false, 'stable')).toBe(false);
+    expect(mockSetUpdaterWindowVisible).not.toHaveBeenCalled();
+  });
+
+  test('offers the nightly on the nightly channel', async () => {
+    serve(manifest('1.0.0', 'stable'), manifest('1.1.0-2026122706', 'nightly'));
+
+    expect(await checkForAppUpdates(dummyTranslate, false, 'nightly')).toBe(true);
+    expect(mockSetUpdaterWindowVisible.mock.calls[0]![4]).toMatchObject({
+      version: '1.1.0-2026122706',
+      signature: 'nightly',
+    });
+  });
+
+  test('offers nothing when a release has no package for the device', async () => {
+    window.__READEST_PACKAGE = 'kindle';
+    serve(manifest('1.1.0', 'stable'), manifest('1.1.0-2026122706', 'nightly'));
+
+    expect(await checkForAppUpdates(dummyTranslate, false, 'stable')).toBe(false);
   });
 });
 

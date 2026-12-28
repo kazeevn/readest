@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { readFlowState } from '@/services/sync/dataFlow/log';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
 import type { SetStateAction } from 'react';
@@ -6,6 +8,8 @@ import type { Book } from '@/types/book';
 import type { EnvConfigType } from '@/services/environment';
 import type { AppService } from '@/types/system';
 import { INDETERMINATE_PROGRESS, type ProgressHandler } from '@/utils/transfer';
+import { useLibraryStore } from '@/store/libraryStore';
+import { markBookDeleted } from '@/utils/book';
 
 /**
  * Issue #5062 — cloud sync providers are independently selectable, so a
@@ -20,7 +24,7 @@ import { INDETERMINATE_PROGRESS, type ProgressHandler } from '@/utils/transfer';
 const routing = vi.hoisted(() => ({
   readestEnabled: true,
   booksSyncEnabled: true,
-  backends: [] as ('webdav' | 'gdrive' | 's3' | 'onedrive')[],
+  backends: [] as ('webdav' | 'gdrive' | 's3' | 'onedrive' | 'icloud')[],
 }));
 
 const runFileBookUpload = vi.hoisted(() => vi.fn(async () => true));
@@ -62,6 +66,14 @@ vi.mock('@/services/sync/file/runLibrarySync', () => ({
   runFileBookDownload,
 }));
 
+const downloadBookOrbitEbook = vi.hoisted(() =>
+  vi.fn(async (_appService: AppService, _book: Book): Promise<boolean> => true),
+);
+vi.mock('@/services/bookorbit/librarySync', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/bookorbit/librarySync')>()),
+  downloadBookOrbitEbook,
+}));
+
 vi.mock('@/services/transferManager', () => ({
   transferManager: {
     queueUpload,
@@ -72,7 +84,10 @@ vi.mock('@/services/transferManager', () => ({
 const { useBookTransferActions } = await import('@/app/library/hooks/useBookTransferActions');
 const { eventDispatcher } = await import('@/utils/event');
 
-const envConfig: EnvConfigType = { getAppService: async () => ({}) as AppService };
+const deleteBook = vi.fn(async (_book: Book, _action: string) => {});
+const envConfig: EnvConfigType = {
+  getAppService: async () => ({ deleteBook }) as unknown as AppService,
+};
 
 const makeBook = (over: Partial<Book> = {}): Book => ({
   hash: 'book-1',
@@ -105,6 +120,7 @@ beforeEach(() => {
   routing.readestEnabled = true;
   routing.booksSyncEnabled = true;
   routing.backends = [];
+  useLibraryStore.getState().setLibrary([]);
 });
 
 describe('useBookTransferActions upload routing (issue #5062)', () => {
@@ -193,6 +209,34 @@ describe('useBookTransferActions upload with Books sync off', () => {
 });
 
 describe('useBookTransferActions download routing (issue #5062)', () => {
+  it.each([
+    'webdav',
+    'gdrive',
+    's3',
+    'onedrive',
+    'icloud',
+  ] as const)('downloads selected books silently from %s with Readest Cloud off (#6715)', async (provider) => {
+    routing.readestEnabled = false;
+    routing.backends = [provider];
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { result, updateBook } = setup();
+    const books = [
+      makeBook({ uploadedAt: 12345 }),
+      makeBook({ hash: 'book-2', uploadedAt: 12345 }),
+    ];
+
+    const results = await Promise.all(
+      books.map((book) => result.current.handleBookDownload(book, { queued: true, silent: true })),
+    );
+
+    expect(results).toEqual([true, true]);
+    for (const book of books) {
+      expect(runFileBookDownload).toHaveBeenCalledWith(envConfig, book, expect.any(Function));
+      expect(updateBook).toHaveBeenCalledWith(envConfig, book);
+    }
+    expect(queueDownload).not.toHaveBeenCalled();
+    expect(dispatchSpy.mock.calls.filter(([event]) => event === 'toast')).toHaveLength(0);
+  });
   it('tries file mirrors first because uploadedAt does not identify which provider has the book (#5009)', async () => {
     routing.readestEnabled = true;
     routing.backends = ['webdav'];
@@ -232,6 +276,7 @@ describe('useBookTransferActions download routing (issue #5062)', () => {
   });
 
   it('falls back to an immediate Readest Cloud download when opening a cloud-shelf book', async () => {
+    localStorage.clear();
     routing.readestEnabled = true;
     routing.backends = ['webdav'];
     runFileBookDownload.mockResolvedValueOnce(false);
@@ -246,6 +291,12 @@ describe('useBookTransferActions download routing (issue #5062)', () => {
     expect(queueDownload).not.toHaveBeenCalled();
     expect(updateBook).toHaveBeenCalledWith(envConfig, book);
     expect(ok).toBe(true);
+    expect(readFlowState().entries[0]).toMatchObject({
+      connector: 'readest-cloud',
+      direction: 'pull',
+      kind: 'books',
+      count: 1,
+    });
   });
 
   it('falls back to a file backend when the book is not in Readest Cloud storage', async () => {
@@ -349,5 +400,195 @@ describe('useBookTransferActions download routing (issue #5062)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('useBookTransferActions deleting a book while it downloads (#9232)', () => {
+  const orbit = { bookOrbitSource: 'bookorbit:ebook:1:2' } as Book['metadata'];
+  const stamp = (book: Book) => {
+    book.downloadedAt = book.coverDownloadedAt = 9000;
+  };
+
+  // Each source stamps the book it is given once the file is here.
+  const sources: [string, Partial<Book>, (during: () => void) => void][] = [
+    [
+      'a file mirror',
+      {},
+      (during) => {
+        routing.backends = ['webdav'];
+        runFileBookDownload.mockImplementationOnce(async (_env, book) => {
+          during();
+          stamp(book);
+          return true;
+        });
+      },
+    ],
+    [
+      'Readest Cloud',
+      {},
+      (during) =>
+        downloadBook.mockImplementationOnce(async (book) => {
+          during();
+          stamp(book);
+        }),
+    ],
+    [
+      'BookOrbit',
+      { metadata: orbit },
+      (during) =>
+        downloadBookOrbitEbook.mockImplementationOnce(async (_app: AppService, book: Book) => {
+          during();
+          stamp(book);
+          return true;
+        }),
+    ],
+  ];
+  const downloadBook = vi.fn(async (_book: Book) => {});
+  const start = (over: Partial<Book>) => {
+    const book = makeBook({ uploadedAt: 12345, ...over });
+    useLibraryStore.getState().setLibrary([book]);
+    const hook = setup({ downloadBook } as unknown as AppService);
+    const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
+    const run = () => hook.result.current.handleBookDownload(book, { redownload: true });
+    return { book, run, dispatch, updateBook: hook.updateBook };
+  };
+
+  it.each(sources)('removes the file %s wrote for a deleted book', async (_name, over, arrange) => {
+    const { book, run, dispatch, updateBook } = start(over);
+    arrange(() => markBookDeleted(book, 5000, false));
+
+    expect(await run()).toBe(false);
+    expect(book).toMatchObject({ deletedAt: 5000, downloadedAt: null, coverDownloadedAt: null });
+    expect(deleteBook).toHaveBeenCalledWith(expect.objectContaining({ hash: 'book-1' }), 'local');
+    expect(updateBook).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    sources,
+  )('removes the file %s wrote for a book no longer in the library', async (_name, over, arrange) => {
+    const { run, dispatch, updateBook } = start(over);
+    arrange(() => useLibraryStore.getState().setLibrary([]));
+
+    expect(await run()).toBe(false);
+    expect(deleteBook).toHaveBeenCalledWith(expect.objectContaining({ hash: 'book-1' }), 'local');
+    expect(updateBook).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    sources,
+  )('removes the file %s wrote for a removed local copy', async (_name, over, arrange) => {
+    const { book, run, updateBook } = start({ ...over, downloadedAt: 2000 });
+    arrange(() => {
+      book.downloadedAt = null;
+    });
+
+    expect(await run()).toBe(false);
+    expect(book.downloadedAt).toBeNull();
+    expect(deleteBook).toHaveBeenCalledWith(expect.objectContaining({ hash: 'book-1' }), 'local');
+    expect(updateBook).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    sources,
+  )('keeps the file %s wrote for a book left alone', async (_name, over, arrange) => {
+    const { book, run, updateBook } = start(over);
+    arrange(() => {});
+
+    expect(await run()).toBe(true);
+    expect(book).toMatchObject({ downloadedAt: 9000, coverDownloadedAt: 9000 });
+    expect(deleteBook).not.toHaveBeenCalled();
+    expect(updateBook).toHaveBeenCalledWith(envConfig, book);
+  });
+
+  it('keeps a change made to the entry while the book downloads', async () => {
+    const { book, run, updateBook } = start({ progress: [1, 100] });
+    downloadBook.mockImplementationOnce(async (downloaded) => {
+      useLibraryStore.getState().setLibrary([{ ...book, progress: [50, 100], updatedAt: 7000 }]);
+      stamp(downloaded);
+    });
+
+    expect(await run()).toBe(true);
+    expect(updateBook).toHaveBeenCalledWith(
+      envConfig,
+      expect.objectContaining({ progress: [50, 100], updatedAt: 7000, downloadedAt: 9000 }),
+    );
+  });
+
+  it('does not report a failure for a deleted book', async () => {
+    const { book, run, dispatch } = start({});
+    downloadBook.mockImplementationOnce(async () => {
+      markBookDeleted(book, 5000, false);
+      throw new Error('No such file or directory');
+    });
+
+    expect(await run()).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('useBookTransferActions BookOrbit books', () => {
+  it('downloads a matched Readest Cloud book from the cloud when this device has no BookOrbit account', async () => {
+    downloadBookOrbitEbook.mockResolvedValueOnce(false);
+    const downloadBook = vi.fn(async () => {});
+    const { result, updateBook } = setup({ downloadBook } as unknown as AppService);
+    const book = makeBook({
+      uploadedAt: 12345,
+      metadata: {
+        title: 'Title',
+        author: 'Author',
+        language: 'en',
+        bookOrbitSource: 'bookorbit:ebook:1:2',
+      },
+    });
+
+    const ok = await result.current.handleBookDownload(book, { queued: false });
+
+    expect(downloadBookOrbitEbook).toHaveBeenCalled();
+    expect(downloadBook).toHaveBeenCalledWith(book, false, false, expect.any(Function));
+    expect(updateBook).toHaveBeenCalledWith(envConfig, book);
+    expect(ok).toBe(true);
+  });
+
+  it('downloads a linked Readest Cloud book from the cloud when the BookOrbit server cannot be reached', async () => {
+    downloadBookOrbitEbook.mockRejectedValueOnce(new Error('BookOrbit file download failed: 503'));
+    const downloadBook = vi.fn(async () => {});
+    const { result } = setup({ downloadBook } as unknown as AppService);
+    const book = makeBook({
+      uploadedAt: 12345,
+      metadata: {
+        title: 'Title',
+        author: 'Author',
+        language: 'en',
+        bookOrbitSource: 'bookorbit:ebook:1:2',
+      },
+    });
+
+    const ok = await result.current.handleBookDownload(book, { queued: false });
+
+    expect(downloadBook).toHaveBeenCalledWith(book, false, false, expect.any(Function));
+    expect(ok).toBe(true);
+  });
+
+  it('reports a failed BookOrbit download of a book kept nowhere else without trying the cloud', async () => {
+    downloadBookOrbitEbook.mockRejectedValueOnce(new Error('BookOrbit file download failed: 503'));
+    const downloadBook = vi.fn(async () => {});
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatch');
+    const { result } = setup({ downloadBook } as unknown as AppService);
+    const book = makeBook({
+      metadata: {
+        title: 'Title',
+        author: 'Author',
+        language: 'en',
+        bookOrbitSource: 'bookorbit:ebook:1:2',
+      },
+    });
+
+    const ok = await result.current.handleBookDownload(book, { queued: false });
+
+    expect(downloadBook).not.toHaveBeenCalled();
+    expect(ok).toBe(false);
+    expect(dispatchSpy).toHaveBeenCalledWith('toast', expect.objectContaining({ type: 'error' }));
   });
 });

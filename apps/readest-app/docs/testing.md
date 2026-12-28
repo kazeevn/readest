@@ -6,7 +6,9 @@ WebDriverIO with Mocha.
 
 ## Unit Tests (`pnpm test`)
 
-Runs tests in a **jsdom** environment. No browser or Tauri runtime required.
+Runs tests in a **jsdom** environment by default, or in **happy-dom** or plain
+**node** for tests that start with `// @vitest-environment happy-dom` or
+`// @vitest-environment node`. No browser or Tauri runtime required.
 
 ```bash
 pnpm test                                       # Run all unit tests
@@ -16,8 +18,34 @@ pnpm test --watch                               # Watch mode
 
 - **Config:** `vitest.config.mts`
 - **Pattern:** `src/**/*.test.ts` (excludes `*.browser.test.ts` and `*.tauri.test.ts`)
-- **Environment:** jsdom
+- **Environment:** jsdom, or happy-dom or node per file
 - **Use for:** Pure logic, utilities, services that don't need real browser APIs or Tauri IPC.
+
+Setting up jsdom costs about 0.7 s per file, more than most tests take to run.
+A test that needs no DOM starts with `// @vitest-environment node`. Use it
+only when the test passes under node without changing the code path it
+checks: modules that branch on `typeof window`, `document`, `navigator` or
+`localStorage` (the custom font, texture and theme stores, `statisticsDb`)
+take another branch under node, so tests that reach them unmocked stay on
+jsdom.
+
+A test that needs a DOM but not jsdom's exact behavior can start with
+`// @vitest-environment happy-dom`, which sets up in about half the time.
+The same rule applies: switch a file only when it passes under happy-dom and
+runs the same app code. happy-dom reports another window size, so tests that
+reach `useResponsiveSize` stay on jsdom, as do selection, Range and XPointer
+tests that happy-dom does not run the same way.
+
+In CI (`CI` set), unit tests use **four workers**. Locally, including the full
+pre-push suite, they use three quarters of the available CPUs, at least one and
+at most 12. Higher concurrency can make CPU-heavy tests exceed the default
+five-second timeout when other work shares the machine (#7239).
+
+Use `pnpm test --run --maxWorkers=4` to lower concurrency, or
+`VITEST_MAX_WORKERS=4 git push` to apply it to the pre-push hook. Vitest's
+`VITEST_MAX_WORKERS` environment variable takes precedence over the config and
+CLI flag. Keep timeouts unchanged when investigating contention, and compare
+complete runs rather than treating isolated retries as a passing full suite.
 
 ## Browser Tests (`pnpm test:browser`)
 
@@ -31,6 +59,14 @@ pnpm test:browser
 - **Pattern:** `src/**/*.browser.test.ts`
 - **Browser:** Chromium (headless, via `@vitest/browser-playwright`)
 - **Use for:** WASM modules (e.g. `@tursodatabase/database-wasm`), Web Worker integration such as bundled dictionary plugins, and browser-specific storage APIs.
+
+### WebKit (`pnpm test:browser:webkit`)
+
+The macOS and iOS apps render in WebKit, which lays pages out differently from Chromium: it cuts anything taller than a page where it falls, where Chromium moves it whole. A browser test of a rule only WebKit needs passes in Chromium either way, so list it in `vitest.browser.webkit.config.mts` too. CI runs those tests in WebKit after the Chromium run.
+
+```bash
+pnpm test:browser:webkit
+```
 
 ## Tauri Integration Tests (`pnpm test:tauri`)
 
@@ -236,4 +272,5 @@ build (`kodev` in a KOReader checkout); nothing in CI needs it.
 | `*.browser.test.ts` | `pnpm test:browser` | Chromium (Playwright) |
 | `*.tauri.test.ts`   | `pnpm test:tauri`   | Tauri WebView         |
 | `*.e2e.ts`          | `pnpm test:e2e`     | Tauri app (WDIO)      |
+| `*.spec.ts`         | `pnpm test:e2e:web` | Web build, see [e2e](../e2e/README.md) |
 | `*.android.test.ts` | `pnpm test:android` | Android device (CDP)  |

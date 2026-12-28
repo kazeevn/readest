@@ -15,6 +15,7 @@ import {
   TEXT_SELECTED_CLASS,
   ThemeCode,
 } from '@/utils/style';
+import { getOSPlatform } from '@/utils/misc';
 import { CustomFont } from '@/styles/fonts';
 import { ViewSettings } from '@/types/book';
 import {
@@ -129,6 +130,27 @@ describe('getFontStyles branches (via getStyles)', () => {
     const css = getStyles(vs, theme);
     expect(css).toContain(':where(html)');
     expect(css).toMatch(/:where\(html\)\s*\{\s*font-family: var\(--serif\)/);
+  });
+
+  // Linux fonts such as DejaVu Sans carry black-and-white glyphs for emoji like
+  // 😭, and Chromium drew them in place of the color emoji font while 💀, which
+  // DejaVu lacks, came out in color (#8690). Only Linux gets the rule.
+  it('renders default-emoji characters with Unicode presentation on Linux only (#8690)', () => {
+    const vs = makeViewSettings({ overrideFont: false, defaultFont: 'Serif' });
+    try {
+      vi.mocked(getOSPlatform).mockReturnValue('linux');
+      const css = getStyles(vs, theme);
+      expect(
+        css.split('@layer emoji-presentation { * { font-variant-emoji: unicode !important; } }'),
+      ).toHaveLength(2);
+      expect(css.match(/font-variant-emoji/g)).toHaveLength(1);
+      for (const platform of ['macos', 'windows', 'ios', 'android'] as const) {
+        vi.mocked(getOSPlatform).mockReturnValue(platform);
+        expect(getStyles(vs, theme)).not.toContain('font-variant-emoji');
+      }
+    } finally {
+      vi.mocked(getOSPlatform).mockReturnValue('macos');
+    }
   });
 
   // The monospace injection is zero-specificity too, so a book's own code font
@@ -550,6 +572,21 @@ describe('getColorStyles branches (via getStyles)', () => {
     expect(css).toContain('border-color: #000 !important');
   });
 
+  // #7415: the resolved table colors are asserted in
+  // override-color-tables.browser.test.ts; this only pins the rule's gating.
+  const tableRule = (css: string) =>
+    css.match(/table, colgroup, col, thead, tbody, tfoot, tr, th, td, caption \{([^}]*)\}/)?.[1] ??
+    '';
+
+  it('overrides table backgrounds only when overrideColor is on (#7415)', () => {
+    const theme = makeThemeCode({ bg: '#fff', fg: '#000' });
+    const on = tableRule(getStyles(makeViewSettings({ overrideColor: true }), theme));
+    expect(on).toContain('background-color: #fff !important');
+    expect(on).toContain('background-image: none !important');
+    const off = tableRule(getStyles(makeViewSettings({ overrideColor: false }), theme));
+    expect(off).not.toContain('!important');
+  });
+
   it('does not force color overrides when overrideColor is false', () => {
     const vs = makeViewSettings({ overrideColor: false });
     const theme = makeThemeCode({ bg: '#fff', fg: '#000' });
@@ -624,12 +661,28 @@ describe('getColorStyles branches (via getStyles)', () => {
       expect(imgBlock).not.toContain('mix-blend-mode: multiply');
     });
 
-    it('keeps the grayscale + multiply treatment when invert is off in dark mode', () => {
+    // They turned gray and all but black on the dark page (#9520).
+    it('leaves pictures as they are when invert is off in dark mode', () => {
       const vs = makeViewSettings({ invertImgColorInDark: false, overrideColor: true });
       const theme = makeThemeCode({ isDarkMode: true, bg: '#1a1a1a', fg: '#e0e0e0' });
       const imgBlock = getImgBlock(getStyles(vs, theme));
-      expect(imgBlock).toContain('filter: grayscale(100%) contrast(1.2) brightness(1.2);');
-      expect(imgBlock).toContain('mix-blend-mode: multiply;');
+      expect(imgBlock).not.toContain('filter:');
+      expect(imgBlock).not.toContain('mix-blend-mode');
+    });
+
+    // The rule for these outranks the plain `img` one.
+    it('leaves the only picture of a sized paragraph as it is there too, and only there', () => {
+      const multiplies = (isDarkMode: boolean, overrideColor: boolean) =>
+        [
+          ...getStyles(
+            makeViewSettings({ invertImgColorInDark: false, overrideColor }),
+            makeThemeCode({ isDarkMode }),
+          ).matchAll(/p\[width\]\[height\] > img:only-child\s*\{([^}]*)\}/g),
+        ].some((m) => m[1]!.includes('mix-blend-mode: multiply;'));
+      expect(multiplies(true, true)).toBe(false);
+      expect(multiplies(true, false)).toBe(true);
+      expect(multiplies(false, true)).toBe(true);
+      expect(multiplies(false, false)).toBe(true);
     });
 
     it('keeps multiply in light mode when overrideColor is on regardless of invert', () => {
@@ -772,6 +825,28 @@ describe('getColorStyles branches (via getStyles)', () => {
     expect(css).toContain('color: #ff6600 !important');
   });
 
+  it('sets --override-text-color only with overrideColor in dark mode (#8697)', () => {
+    const dark = makeThemeCode({
+      isDarkMode: true,
+      bg: '#1a1a1a',
+      fg: '#e0e0e0',
+      primary: '#ff6600',
+    });
+    const css = getStyles(makeViewSettings({ overrideColor: true }), dark);
+    expect(css).toMatch(/html \{[^}]*--override-text-color: #e0e0e0;/);
+    expect(css).toMatch(/a:any-link \{[^}]*--override-text-color: #ff6600;/);
+    for (const [overrideColor, isDarkMode] of [
+      [false, true],
+      [true, false],
+      [false, false],
+    ]) {
+      const theme = makeThemeCode({ ...dark, isDarkMode });
+      expect(getStyles(makeViewSettings({ overrideColor }), theme)).not.toContain(
+        '--override-text-color',
+      );
+    }
+  });
+
   it('does not apply lightblue link color in light mode', () => {
     const vs = makeViewSettings({ overrideColor: false });
     const theme = makeThemeCode({ isDarkMode: false });
@@ -850,10 +925,19 @@ describe('getColorStyles branches (via getStyles)', () => {
     expect(css).toMatch(/svg,\s*img\s*\{[^}]*background-color:\s*transparent\s*!important/);
   });
 
-  it('applies screen blend mode for inline images in dark mode', () => {
+  it('draws inline images as ink in the text color in dark mode (#7981)', () => {
     const vs = makeViewSettings();
     const theme = makeThemeCode({ isDarkMode: true, bg: '#1a1a1a', fg: '#e0e0e0' });
     const css = getStyles(vs, theme);
+    expect(css).toContain('filter: url(#readest-dark-monochrome-e0e0e0);');
+    expect(css).toContain('mix-blend-mode: normal');
+  });
+
+  it('keeps screen blending for inline images when inverting images in dark mode', () => {
+    const vs = makeViewSettings({ invertImgColorInDark: true });
+    const theme = makeThemeCode({ isDarkMode: true, bg: '#1a1a1a', fg: '#e0e0e0' });
+    const css = getStyles(vs, theme);
+    expect(css).not.toContain('readest-dark-monochrome');
     expect(css).toContain('mix-blend-mode: screen');
   });
 
@@ -955,7 +1039,14 @@ describe('translated text style (via getStyles)', () => {
 // ---------------------------------------------------------------------------
 describe('getRubyStyles branches (via getStyles)', () => {
   const theme = makeThemeCode();
+  const rubyBlock = (css: string) => css.match(/ruby\.wl-gloss\s*\{([^}]*)\}/)?.[1] ?? '';
   const rtBlock = (css: string) => css.match(/ruby\.wl-gloss\s*>\s*rt\s*\{([^}]*)\}/)?.[1] ?? '';
+
+  it('keeps glossed words unbroken and centered under their hint (#7880)', () => {
+    const block = rubyBlock(getStyles(makeViewSettings(), theme));
+    expect(block).toMatch(/white-space:\s*nowrap/);
+    expect(block).toMatch(/ruby-align:\s*center/);
+  });
 
   it('defaults the gloss to 0.5em and muted (opacity 0.7, no color override)', () => {
     const block = rtBlock(getStyles(makeViewSettings(), theme));
@@ -1111,6 +1202,38 @@ describe('instant-highlight selection suppression stays out of getStyles', () =>
 });
 
 describe('link touch hold (#6242)', () => {
+  it('keeps linked images hit-testable while text links stay suppressed', () => {
+    const iframe = document.createElement('iframe');
+    document.body.append(iframe);
+    try {
+      const doc = iframe.contentDocument!;
+      const style = doc.createElement('style');
+      style.textContent = getStyles(makeViewSettings(), makeThemeCode());
+      doc.head.append(style);
+      doc.body.innerHTML = `
+        <a href="#figure"><img id="figure" src="figure.png"></a>
+        <a href="#svg"><svg><image id="svg" href="figure.png"/></svg></a>
+        <a href="#note" id="text">note</a>
+        <a href="#glyph"><img id="glyph" zy-enlarge-src="none" style="pointer-events:none"></a>
+        <a href="#svg-glyph"><svg zy-enlarge-src="none"><image id="svg-glyph" href="figure.png"/></svg></a>
+      `;
+      doc.documentElement.classList.add(LINK_TOUCH_HOLD_CLASS);
+      const pointerEvents = (id: string) =>
+        doc.defaultView!.getComputedStyle(doc.getElementById(id)!).pointerEvents;
+      expect(pointerEvents('figure'), 'linked HTML image receives the hold').toBe('auto');
+      expect(pointerEvents('svg'), 'linked SVG image receives the hold').toBe('auto');
+      expect(pointerEvents('text'), 'text links stay out of hit testing').toBe('none');
+      expect(pointerEvents('glyph'), 'non-enlargeable glyph stays out of hit testing').toBe('none');
+      expect(pointerEvents('svg-glyph'), 'non-enlargeable SVG stays out of hit testing').toBe(
+        'none',
+      );
+      doc.documentElement.classList.remove(LINK_TOUCH_HOLD_CLASS);
+      expect(pointerEvents('text'), 'text link is clickable after release').toBe('auto');
+    } finally {
+      iframe.remove();
+    }
+  });
+
   it('takes links out of hit testing while a touch is held', () => {
     // Chromium's touch adjustment snaps a long press onto a link within reach
     // of the finger, and a long press on a link never starts a text selection.
@@ -1145,5 +1268,45 @@ describe('link hit area in link-dense sections', () => {
     );
     expect(css).toMatch(new RegExp(`html\\.${LINK_HIT_AREA_CLASS} a::before\\s*\\{`));
     expect(css).not.toMatch(/(^|\n)\s*a\s*\{\s*position: relative !important;/);
+  });
+});
+
+// Books are designed for a light page, so their colors only change on a dark one
+// or when the reader turns on Override Book Color.
+describe('hardcoded text colors (via getStyles)', () => {
+  const takesThemeColor = (style: string, isDarkMode: boolean, overrideColor = false) => {
+    const css = getStyles(makeViewSettings({ overrideColor }), makeThemeCode({ isDarkMode }));
+    const selector = css.match(/font\[color="#000000"\][^{]*/)?.[0];
+    const el = document.createElement('span');
+    el.setAttribute('style', style);
+    return !!selector && el.matches(selector);
+  };
+
+  it.each([
+    'color:#000',
+    'color: #000000; margin: 0',
+    'color:#000!important',
+    'color:black',
+    'color: rgb(0, 0, 0)',
+    // near-black colors are unreadable on a dark page too
+    'color:#00007f',
+    'color: #000080;',
+    // white text on a black box
+    'background-color:#000;color:#fff',
+    'background-color: black; color: white',
+    'border-color:#000;color:#cc0000',
+  ])('keeps the text color of "%s" on a light page only', (style) => {
+    expect(takesThemeColor(style, false)).toBe(false);
+    expect(takesThemeColor(style, true)).toBe(true);
+    expect(takesThemeColor(style, false, true)).toBe(true);
+  });
+
+  it('replaces black from stylesheets on the same pages', () => {
+    const css = (isDarkMode: boolean, overrides: Partial<ViewSettings> = {}) =>
+      getStyles(makeViewSettings(overrides), makeThemeCode({ fg: '#123456', isDarkMode }));
+    expect(css(false)).not.toContain('--black-text-color');
+    expect(css(false, { isEink: true })).not.toContain('--black-text-color');
+    expect(css(true)).toContain('--black-text-color: #123456;');
+    expect(css(false, { overrideColor: true })).toContain('--black-text-color: #123456;');
   });
 });

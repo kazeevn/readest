@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { TTSController } from '@/services/tts/TTSController';
 import { TTSClient, TTSMessageEvent } from '@/services/tts/TTSClient';
@@ -210,6 +211,22 @@ describe('TTSController lifecycle', () => {
     expect(ended).toHaveBeenCalledTimes(1);
     expect((ended.mock.calls[0]![0] as CustomEvent).detail.reason).toBe('ended');
     expect(controller.terminated).toBe(true);
+  });
+
+  test('a voice that fails ends the session with the reason it gave', async () => {
+    const ended = vi.fn();
+    controller.addEventListener('tts-session-ended', ended);
+    (controller.ttsClient.speak as ReturnType<typeof vi.fn>).mockImplementation(
+      async function* (): AsyncIterable<TTSMessageEvent> {
+        yield { code: 'error', message: 'DAILY_QUOTA_EXCEEDED' };
+      },
+    );
+    await controller.speak('<speak>text</speak>');
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(1));
+    expect((ended.mock.calls[0]![0] as CustomEvent).detail).toEqual({
+      reason: 'error',
+      message: 'DAILY_QUOTA_EXCEEDED',
+    });
   });
 
   test('a new speak resets terminated', async () => {

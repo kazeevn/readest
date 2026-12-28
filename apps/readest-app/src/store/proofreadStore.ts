@@ -1,10 +1,10 @@
 import { create } from 'zustand';
-import { ProofreadRule, ProofreadScope, ViewSettings } from '@/types/book';
+import { ProofreadRule, ProofreadScope } from '@/types/book';
 import { SystemSettings } from '@/types/settings';
 import { EnvConfigType } from '@/services/environment';
+import { saveViewSettings } from '@/helpers/settings';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
-import { useBookDataStore } from '@/store/bookDataStore';
 import { uniqueId } from '@/utils/misc';
 import { ensureRuleId } from '@/utils/proofread';
 
@@ -38,12 +38,7 @@ interface ProofreadStoreState {
     ruleId: string,
     updates: Partial<Omit<ProofreadRule, 'id'>>,
   ) => Promise<void>;
-  removeRule: (
-    envConfig: EnvConfigType,
-    bookKey: string,
-    ruleId: string,
-    scope: ProofreadScope,
-  ) => Promise<void>;
+  removeRule: (envConfig: EnvConfigType, bookKey: string, ruleId: string) => Promise<void>;
   toggleRule: (envConfig: EnvConfigType, bookKey: string, ruleId: string) => Promise<void>;
   /**
    * Persist a drag-to-reorder of one rule category. `orderedIds` is the new
@@ -124,40 +119,29 @@ export const useProofreadStore = create<ProofreadStoreState>(() => ({
   },
 
   updateRule: async (envConfig, bookKey, ruleId, updates) => {
-    if (updates.scope === 'library') {
-      await updateGlobalRule(envConfig, ruleId, updates);
-    } else {
-      await updateBookRule(envConfig, bookKey, ruleId, updates);
-    }
+    const { inBook, inLibrary } = findRule(bookKey, ruleId);
+    if (inBook) await updateBookRule(envConfig, bookKey, ruleId, updates);
+    if (inLibrary) await updateGlobalRule(envConfig, ruleId, updates);
   },
 
-  removeRule: async (envConfig, bookKey, ruleId, scope) => {
-    if (scope === 'library') {
-      await removeGlobalRule(envConfig, ruleId);
-    } else {
-      await removeBookRule(envConfig, bookKey, ruleId);
-    }
+  removeRule: async (envConfig, bookKey, ruleId) => {
+    const { inBook, inLibrary } = findRule(bookKey, ruleId);
+    if (inBook) await removeBookRule(envConfig, bookKey, ruleId);
+    if (inLibrary) await removeGlobalRule(envConfig, ruleId);
   },
 
   toggleRule: async (envConfig, bookKey, ruleId) => {
-    const { getMergedRules } = useProofreadStore.getState();
-    const mergedRules = getMergedRules(bookKey);
-    const rule = mergedRules.find((r) => r.id === ruleId);
+    const { inBook, inLibrary } = findRule(bookKey, ruleId);
+    const rule = inBook ?? inLibrary;
 
     if (!rule) {
       throw new Error(`Rule not found: ${ruleId}`);
     }
 
-    // `scope` has to ride along: updateRule routes on `updates.scope`, so
-    // dropping it sent library rules down the book branch, where they don't
-    // exist -- the switch wrote nothing and looked dead. And the list reads
-    // `enabled !== false` as on, so an absent flag must flip to false rather
-    // than to `!undefined` (true), which would leave the rule enabled.
+    // The list reads `enabled !== false` as on, so an absent flag must flip to
+    // false rather than to `!undefined` (true), which would leave the rule enabled.
     const { updateRule } = useProofreadStore.getState();
-    await updateRule(envConfig, bookKey, ruleId, {
-      scope: rule.scope,
-      enabled: rule.enabled === false,
-    });
+    await updateRule(envConfig, bookKey, ruleId, { enabled: rule.enabled === false });
   },
 
   reorderRules: async (envConfig, bookKey, orderedIds) => {
@@ -191,6 +175,20 @@ export const useProofreadStore = create<ProofreadStoreState>(() => ({
   },
 }));
 
+// Change a rule in every list that holds it live, not by its scope. Earlier
+// versions wrote book and selection rules into the library list (#8448): they
+// keep their scope there, and a book may hold its own copy as well.
+function findRule(bookKey: string, ruleId: string) {
+  const { getBookRules, getGlobalRules } = useProofreadStore.getState();
+  const inLibrary = getGlobalRules().find((r) => r.id === ruleId);
+  // The book's settings are null while its viewer reloads. Fail then, so the
+  // caller keeps the change, unless the library list holds the rule.
+  if (!useReaderStore.getState().getViewSettings(bookKey) && !inLibrary) {
+    throw new Error(`No viewSettings found for book: ${bookKey}`);
+  }
+  return { inBook: getBookRules(bookKey).find((r) => r.id === ruleId), inLibrary };
+}
+
 async function addBookRule(
   envConfig: EnvConfigType,
   bookKey: string,
@@ -202,7 +200,7 @@ async function addBookRule(
   const viewSettings = getViewSettings(bookKey);
   if (!viewSettings) return;
 
-  const existingRules = viewSettings.proofreadRules || [];
+  const existingRules = [...(viewSettings.proofreadRules || [])];
 
   if (scope === 'selection') {
     // Always add new single-instance rules (each has unique ID)
@@ -284,31 +282,7 @@ async function updateBookViewSettings(
   bookKey: string,
   rules: ProofreadRule[],
 ): Promise<void> {
-  const { getViewSettings, setViewSettings } = useReaderStore.getState();
-  const { getConfig, saveConfig } = useBookDataStore.getState();
-  const { settings } = useSettingsStore.getState();
-
-  const viewSettings = getViewSettings(bookKey);
-  if (!viewSettings) {
-    throw new Error(`No viewSettings found for book: ${bookKey}`);
-  }
-
-  const updatedViewSettings: ViewSettings = {
-    ...viewSettings,
-    proofreadRules: rules,
-  };
-
-  setViewSettings(bookKey, updatedViewSettings);
-
-  const config = getConfig(bookKey);
-  if (config) {
-    await saveConfig(
-      envConfig,
-      bookKey,
-      { ...config, viewSettings: updatedViewSettings, updatedAt: Date.now() },
-      settings,
-    );
-  }
+  await saveViewSettings(envConfig, bookKey, 'proofreadRules', rules, true, false);
 }
 
 async function addGlobalRule(envConfig: EnvConfigType, rule: ProofreadRule): Promise<void> {

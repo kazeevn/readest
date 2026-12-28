@@ -41,11 +41,14 @@ msgstr "Descărcate %1 din %2 (omise %3)."
 msgid "Downloaded %1 of %2."
 msgstr "Descărcate %1 din %2."
 
-msgid "Set Home folder in File Manager first to enable downloads."
-msgstr "Setează mai întâi folderul Acasă în Manager de fișiere pentru a permite descărcările."
-
 msgid "No books to download."
 msgstr "Nicio carte de descărcat."
+
+msgid "Pick a folder for downloaded books"
+msgstr "Alege un folder pentru cărțile descărcate"
+
+msgid "Set Home folder in File Manager first to enable downloads."
+msgstr "Setează mai întâi folderul Acasă în Manager de fișiere pentru a permite descărcările."
 
 msgid "Library view"
 msgstr "Vizualizare bibliotecă"
@@ -95,6 +98,15 @@ msgstr "Descrescător"
 msgid "Ascending"
 msgstr "Crescător"
 
+msgid "Download to"
+msgstr "Descarcă în"
+
+msgid "Download folder"
+msgstr "Folder descărcare"
+
+msgid "Ask each time"
+msgstr "Întreabă de fiecare dată"
+
 msgid "Actions"
 msgstr "Acțiuni"
 
@@ -112,9 +124,6 @@ msgstr "Rescanează biblioteca"
 
 msgid "Download folder…"
 msgstr "Folder descărcare…"
-
-msgid "Pick a folder for downloaded books"
-msgstr "Alege un folder pentru cărțile descărcate"
 
 msgid "Sign in to Readest to open the Library"
 msgstr "Conectează-te la Readest pentru a deschide biblioteca"
@@ -184,6 +193,12 @@ msgstr "Elimini această carte din cloud și de pe dispozitiv?"
 
 msgid "Remove"
 msgstr "Elimină"
+
+msgid "Remove from Library, Keep File"
+msgstr "Elimină din bibliotecă, păstrează fișierul"
+
+msgid "Remove this book from your library and the cloud? The file stays on this device."
+msgstr "Elimini această carte din bibliotecă și din cloud? Fișierul rămâne pe acest dispozitiv."
 
 msgid "Remove from Cloud Only"
 msgstr "Elimină numai din cloud"
@@ -287,14 +302,14 @@ msgstr "Nicio carte deschisă"
 msgid "Uploaded to Readest:"
 msgstr "Încărcat în Readest:"
 
+msgid "Auto sync"
+msgstr "Sincronizare automată"
+
 msgid "Log in Readest Account"
 msgstr "Autentificare în contul Readest"
 
 msgid "Log out as %1"
 msgstr "Deconectare de la %1"
-
-msgid "Auto sync"
-msgstr "Sincronizare automată"
 
 msgid "Readest library"
 msgstr "Biblioteca Readest"
@@ -349,6 +364,9 @@ msgstr "Amprenta cărții"
 
 msgid "Identifiers"
 msgstr "Identificatori"
+
+msgid "File Name"
+msgstr "Numele fișierului"
 
 msgid "Last Synced"
 msgstr "Ultima sincronizare"
@@ -524,17 +542,26 @@ msgstr "Autentificare"
 msgid "Please enter both email and password"
 msgstr "Introdu emailul și parola"
 
+msgid "Sign in with a code"
+msgstr "Conectează-te cu un cod"
+
 msgid "Please configure Supabase URL and API key first"
 msgstr "Configurează mai întâi URL-ul Supabase și cheia API"
 
 msgid "Logging in..."
 msgstr "Se conectează…"
 
+msgid "Login failed: %1"
+msgstr "Autentificare eșuată: %1"
+
 msgid "Successfully logged in to Readest"
 msgstr "Autentificat în Readest"
 
-msgid "Login failed: %1"
-msgstr "Autentificare eșuată: %1"
+msgid "Scan the QR code with a phone signed in to Readest, or open %1 and enter this code:\n\n%2"
+msgstr "Scanează codul QR cu un telefon conectat la Readest sau deschide %1 și introdu acest cod:\n\n%2"
+
+msgid "The code expired. Please try again."
+msgstr "Codul a expirat. Te rugăm să încerci din nou."
 
 msgid "Logged out from Readest"
 msgstr "Deconectat de la Readest"

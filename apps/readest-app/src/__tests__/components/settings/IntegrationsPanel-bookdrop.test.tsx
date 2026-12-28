@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,9 +10,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  */
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
-vi.mock('@/context/EnvContext', () => ({
-  useEnv: () => ({ envConfig: {}, appService: { isDesktopApp: true } }),
-}));
+// One object for every render, as in the app: the panel's loads run when it changes.
+vi.mock('@/context/EnvContext', () => {
+  const env = { envConfig: {}, appService: { isDesktopApp: true } };
+  return { useEnv: () => env };
+});
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: null }) }));
 vi.mock('@/hooks/useTranslation', () => ({
   useTranslation: () => (s: string, o?: Record<string, unknown>) =>
@@ -20,13 +23,14 @@ vi.mock('@/hooks/useTranslation', () => ({
 vi.mock('@/hooks/useQuotaStats', () => ({
   useQuotaStats: () => ({ userProfilePlan: 'free', customizationPurchased: false }),
 }));
-vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: () => ({
+vi.mock('@/store/settingsStore', () => {
+  const store = () => ({
     settings: {},
     requestedSubPage: null,
     setRequestedSubPage: vi.fn(),
-  }),
-}));
+  });
+  return { useSettingsStore: Object.assign(store, { getState: store }) };
+});
 vi.mock('@/services/environment', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/environment')>()),
   isTauriAppPlatform: () => true,
@@ -37,6 +41,7 @@ vi.mock('@/app/opds/components/CatalogManager', () => ({ CatalogManager: () => n
 import IntegrationsPanel from '@/components/settings/IntegrationsPanel';
 import { useLocalSendStore } from '@/store/localsendStore';
 import { isLocalSendEnabled, setLocalSendEnabled } from '@/services/localsend/devicePrefs';
+import { recordFlow } from '@/services/sync/dataFlow/log';
 import { eventDispatcher } from '@/utils/event';
 
 const bookDropSection = () =>
@@ -92,5 +97,37 @@ describe('IntegrationsPanel Nearby BookDrop section', () => {
     return vi.waitFor(() =>
       expect(screen.getByLabelText<HTMLInputElement>('Enable Nearby BookDrop').checked).toBe(false),
     );
+  });
+});
+
+describe('IntegrationsPanel Data Flow icon', () => {
+  const heading = () => screen.getByRole('heading', { name: 'Integrations' }).parentElement!;
+
+  it('sits in the header as a quiet info icon when nothing is wrong', () => {
+    render(<IntegrationsPanel />);
+
+    const icon = within(heading()).getByRole('button', { name: 'Data Flow' });
+    expect(icon.textContent).toBe('');
+    expect(screen.queryByText('Reading Data')).toBeNull();
+  });
+
+  it('turns into a count of what needs attention', () => {
+    recordFlow({ connector: 'localsend', direction: 'push', kind: 'books', error: 'Reset' });
+    render(<IntegrationsPanel />);
+
+    const icon = within(heading()).getByRole('button', {
+      name: 'Data Flow: Needs attention: 1',
+    });
+    expect(icon.textContent).toBe('1');
+  });
+
+  it('opens the Data Flow page', () => {
+    render(<IntegrationsPanel />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Data Flow' }));
+
+    expect(
+      screen.getByText('See where your reading data comes from and where it goes'),
+    ).toBeTruthy();
   });
 });

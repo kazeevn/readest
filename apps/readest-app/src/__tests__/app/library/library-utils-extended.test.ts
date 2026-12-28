@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+// @vitest-environment happy-dom
+import { describe, it, expect, vi } from 'vitest';
 import {
   createBookFilter,
   getBreadcrumbs,
@@ -111,17 +112,16 @@ describe('createBookFilter', () => {
     expect(filter(book)).toBe(false);
   });
 
-  it('should handle invalid regex gracefully by doing substring match', () => {
-    // The string "[invalid" is an invalid regex pattern
-    const filter = createBookFilter('[invalid');
-    const book = createMockBook({ title: 'A book with [invalid text' });
-    expect(filter(book)).toBe(true);
-  });
-
-  it('should not match when invalid regex query does not match', () => {
-    const filter = createBookFilter('[invalid');
-    const book = createMockBook({ title: 'Normal Title', author: 'Normal Author' });
-    expect(filter(book)).toBeFalsy();
+  it('tries an unfinished pattern once before matching it as plain text across books', () => {
+    const part = createMockBook({ title: 'A Theological-Political Treatise [Part IV]' });
+    const novel = createMockBook({ title: 'Pride and Prejudice' });
+    const compile = vi.spyOn(globalThis, 'RegExp');
+    try {
+      expect([novel, part].filter(createBookFilter('[Part'))).toEqual([part]);
+      expect(compile.mock.calls.filter(([pattern]) => pattern === '[Part')).toHaveLength(1);
+    } finally {
+      compile.mockRestore();
+    }
   });
 
   it('should support regex patterns', () => {
@@ -196,9 +196,11 @@ describe('getBookSortValue', () => {
     expect(value).toBe(new Date('2023-01-15').getTime());
   });
 
-  it('should return 0 for Published sort when no published date', () => {
+  it('should return year 1 for Published sort when no published date', () => {
     const book = createMockBook({ metadata: {} });
-    expect(getBookSortValue(book, LibrarySortByType.Published)).toBe(0);
+    expect(getBookSortValue(book, LibrarySortByType.Published)).toBe(
+      new Date('0001-01-01').getTime(),
+    );
   });
 
   it('should return 0 for Published sort when date is invalid', () => {

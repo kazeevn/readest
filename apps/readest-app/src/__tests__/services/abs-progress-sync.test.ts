@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { readFlowState } from '@/services/sync/dataFlow/log';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   resolveResumePosition,
@@ -252,6 +254,49 @@ describe('AbsProgressSyncer', () => {
     expect(() => syncer.hooks().onTick!(15)).not.toThrow();
   });
 
+  describe('data flow', () => {
+    beforeEach(() => localStorage.clear());
+
+    it('reports each session sync', async () => {
+      await syncer.begin(0, 0);
+      syncer.hooks().onTick!(15);
+
+      await vi.waitFor(() =>
+        expect(readFlowState().entries[0]).toMatchObject({
+          connector: 'audiobookshelf',
+          direction: 'push',
+          kind: 'progress',
+          count: 1,
+        }),
+      );
+    });
+
+    it('reports the position read when a session opens', async () => {
+      await syncer.begin(0, 0);
+
+      expect(readFlowState().totals['audiobookshelf:pull:progress']?.count).toBe(1);
+    });
+
+    it('reports the final position sent when a session ends', async () => {
+      await syncer.begin(0, 0);
+      syncer.hooks().onEnd!(600);
+
+      await vi.waitFor(() =>
+        expect(readFlowState().entries[0]).toMatchObject({ direction: 'push', kind: 'progress' }),
+      );
+    });
+
+    it('reports a failed session sync', async () => {
+      client.syncSession.mockRejectedValueOnce(new Error('offline'));
+      await syncer.begin(0, 0);
+      syncer.hooks().onTick!(15);
+
+      await vi.waitFor(() =>
+        expect(readFlowState().entries[0]).toMatchObject({ error: 'offline' }),
+      );
+    });
+  });
+
   describe('local cache', () => {
     const seedBook = (): Book => {
       const book: Book = {
@@ -336,6 +381,21 @@ describe('AbsProgressSyncer', () => {
       // resume position if the app is killed right after.
       hooks.onEnd!(520);
       expect(appService.saveLibraryBooks).toHaveBeenCalledTimes(2);
+    });
+
+    // #8872: a session that never loaded a track has no position to save.
+    it('onEnd with no position closes the session without one and keeps the saved progress', async () => {
+      localStorage.clear();
+      const book: Book = { ...seedBook(), progress: [1800, 3600] };
+      useLibraryStore.getState().setLibrary([book]);
+      const { localSyncer, appService } = makeSyncer();
+      await localSyncer.begin(1800, 0);
+      localSyncer.hooks().onEnd!(null);
+
+      await vi.waitFor(() => expect(client.closeSession).toHaveBeenCalledExactlyOnceWith('sess1'));
+      expect(useLibraryStore.getState().library[0]).toBe(book);
+      expect(appService.saveLibraryBooks).not.toHaveBeenCalled();
+      expect(readLocalLastPlayedAt('h1')).toBe(0);
     });
 
     it('onPause forces the disk write even inside the throttle window', async () => {

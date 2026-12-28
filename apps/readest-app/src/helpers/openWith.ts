@@ -1,4 +1,5 @@
 import { isWebAppPlatform, hasCli } from '@/services/environment';
+import { isAniListOAuthRedirectUrl } from '@/services/anilist/anilistOAuth';
 import { AppService } from '@/types/system';
 import { getCurrent } from '@tauri-apps/plugin-deep-link';
 
@@ -46,22 +47,53 @@ const parseCLIOpenWithFiles = async () => {
   return files;
 };
 
+/**
+ * Turn a file:// URL the OS handed the app into a filesystem path.
+ *
+ * decodeURI leaves percent-encoded reserved characters (%3B for ;,
+ * %23 for #, ...) untouched, so a file whose name contains one kept the
+ * escape in its path and no longer named a real file: opening
+ * Anne_Carson;.epub from Finder or Calibre fell through to the library
+ * screen instead of the book (#7553). decodeURIComponent decodes them.
+ * A malformed escape (a literal % in the name) falls back to the raw
+ * string instead of throwing out of the whole open-with flow.
+ */
+export const decodeFileUrlPath = (url: string): string => {
+  const path = url.startsWith('file://') ? url.slice('file://'.length) : url;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+};
+
 const parseIntentOpenWithFiles = async (appService: AppService | null) => {
-  const urls = await getCurrent();
+  let urls;
+  try {
+    urls = await getCurrent();
+  } catch (err) {
+    // A runtime without the deep-link plugin (Readest Lite) rejects here. Treat it
+    // as "no intent files": the library init awaiting this would skip loading the
+    // library and show it empty.
+    console.warn('Failed to read open-with intent URLs', err);
+    return null;
+  }
   if (urls && urls.length > 0) {
-    console.log('Intent Open with URL:', urls);
     return urls
       .map((url) => {
         if (url.startsWith('file://')) {
+          console.log('Intent Open with URL:', url);
           if (appService?.isIOSApp) {
-            return decodeURI(url);
+            return url;
           } else {
-            return decodeURI(url.replace('file://', ''));
+            return decodeFileUrlPath(url);
           }
         } else if (url.startsWith('content://')) {
+          console.log('Intent Open with URL:', url);
           return url;
         } else {
-          console.info('Skip non-file URL:', url);
+          // It can be a sign-in's answer, token included, and crash reports carry the log.
+          console.info('Skip non-file URL:', url.split(':')[0]);
           return null;
         }
       })
@@ -97,5 +129,6 @@ export const parseOpenWithFiles = async (appService: AppService | null) => {
   if (!files || files.length === 0) {
     files = await parseIntentOpenWithFiles(appService);
   }
-  return files;
+  // Closed while the reader was signing in, the app is started by the answer.
+  return files && files.filter((file) => !isAniListOAuthRedirectUrl(file));
 };

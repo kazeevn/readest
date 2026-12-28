@@ -1,6 +1,8 @@
+// @vitest-environment node
 // A book streamed from Audiobookshelf keeps `format: 'ABS'` in the library, so
 // the reader store records the format the document parsed as next to bookDoc.
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { md5 } from 'js-md5';
 
 import type { BookData } from '@/store/bookDataStore';
 
@@ -22,6 +24,9 @@ vi.mock('@/utils/book', () => ({
   formatTitle: vi.fn((t: string) => t),
   getMetadataHash: vi.fn(() => 'hash'),
   getPrimaryLanguage: vi.fn(() => 'en'),
+  parseSeriesPosition: vi.fn((position?: string | number) =>
+    position === undefined ? undefined : Number(position),
+  ),
 }));
 vi.mock('@/utils/path', () => ({ getBaseFilename: vi.fn((n: string) => n) }));
 vi.mock('@/services/constants', () => ({ SUPPORTED_LANGNAMES: {} }));
@@ -41,14 +46,18 @@ import { DocumentLoader } from '@/libs/document';
 
 const book = { hash: 'stub', format: 'ABS', title: 'Streamed' };
 
-const open = async () => {
+const open = async (
+  libraryBook: object = book,
+  file = new File([], 'streamed.epub'),
+  belongsTo?: object,
+) => {
   vi.mocked(DocumentLoader).mockImplementation(function () {
-    const bookDoc = { metadata: { title: 'Streamed' }, sections: [], toc: [] };
+    const bookDoc = { metadata: { title: 'Streamed', belongsTo }, sections: [], toc: [] };
     return { open: async () => ({ book: bookDoc, format: 'EPUB' }) };
   } as never);
-  vi.mocked(useLibraryStore.getState().getBookByHash).mockReturnValue(book as never);
+  vi.mocked(useLibraryStore.getState().getBookByHash).mockReturnValue(libraryBook as never);
   const appService = {
-    loadBookContent: async () => ({ file: new File([], 'streamed.epub') }),
+    loadBookContent: async () => ({ file }),
     resolveNativeBookFilePath: async () => null,
     loadBookConfig: async () => ({ viewSettings: {}, updatedAt: 0 }),
   };
@@ -74,5 +83,69 @@ describe('readerStore records the parsed document format', () => {
     await open();
     expect(DocumentLoader).not.toHaveBeenCalled();
     expect(bookData().docFormat).toBe('EPUB');
+  });
+
+  // KOReader Sync needs the id KOReader computes for the same file (#7088).
+  test("keeps an Audiobookshelf ebook's partial MD5 with the book", async () => {
+    // A file under 1 KiB is a single partialMD5 chunk: the md5 of all of it.
+    const bytes = 'PK epub bytes';
+    const ebook = { ...book, metadata: { title: 'Streamed', absMediaType: 'ebook' } };
+    await open(ebook, new File([bytes], 'streamed.epub'));
+    expect(bookData().book?.metadata?.absFileHash).toBe(md5(bytes));
+  });
+
+  // The server can replace an item's file under the same abs:// path.
+  test('rehashes an Audiobookshelf ebook whose file was replaced', async () => {
+    const bytes = 'PK new edition';
+    const ebook = {
+      ...book,
+      metadata: { title: 'Streamed', absMediaType: 'ebook', absFileHash: md5('PK old edition') },
+    };
+    await open(ebook, new File([bytes], 'streamed.epub'));
+    expect(bookData().book?.metadata?.absFileHash).toBe(md5(bytes));
+  });
+
+  test('opens the book when hashing an Audiobookshelf ebook stalls', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const stalled = new File(['PK'], 'streamed.epub');
+      stalled.slice = () => ({ arrayBuffer: () => new Promise(() => {}) }) as never;
+      const ebook = { ...book, metadata: { title: 'Streamed', absMediaType: 'ebook' } };
+      let opened = false;
+      void open(ebook, stalled).then(() => {
+        opened = true;
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(opened).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("readerStore fills in the series from the book's file", () => {
+  beforeEach(() => useBookDataStore.setState({ booksData: {} }));
+
+  const fileSeries = { series: { name: 'File Series', position: '2', total: '7' } };
+  const openWithSeries = async (series: object) => {
+    await open(
+      { ...book, metadata: { title: 'Streamed', ...series } },
+      new File([], 'streamed.epub'),
+      fileSeries,
+    );
+    const { series: name, seriesIndex, seriesTotal } = bookData().book!.metadata!;
+    return { name, seriesIndex, seriesTotal };
+  };
+
+  test('fills what the book is missing', async () => {
+    const filled = { name: 'File Series', seriesIndex: 2, seriesTotal: 7 };
+    expect(await openWithSeries({})).toEqual(filled);
+    useBookDataStore.setState({ booksData: {} });
+    expect(await openWithSeries({ series: 'File Series' })).toEqual(filled);
+  });
+
+  // An OPDS entry can name another series than the file, without an index (#9301).
+  test("does not number another series with the file's index", async () => {
+    expect(await openWithSeries({ series: 'Feed Series' })).toEqual({ name: 'Feed Series' });
   });
 });

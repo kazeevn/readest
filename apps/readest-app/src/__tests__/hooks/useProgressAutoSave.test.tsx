@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 
@@ -17,15 +18,22 @@ const h = vi.hoisted(() => {
   };
 
   const state = {
-    config: { location: 'cfi-loc', updatedAt: 1000 } as { location: string; updatedAt: number },
+    config: { location: 'cfi-loc', updatedAt: 1000 } as {
+      location?: string;
+      updatedAt: number;
+      positionTime?: { location: string; at: number; isFirst?: true };
+    },
     progress: { location: 'cfi-loc' } as Progress,
     previewMode: false,
+    bookData: null as object | null,
   };
 
   return {
     makeStore,
     state,
-    saveConfigMock: vi.fn(async () => {}),
+    saveConfigMock: vi.fn(
+      async (_env: unknown, _bookKey: string, _config: { location: string }) => {},
+    ),
   };
 });
 
@@ -36,6 +44,10 @@ vi.mock('@/context/EnvContext', () => ({
 vi.mock('@/store/bookDataStore', () => ({
   useBookDataStore: h.makeStore({
     getConfig: () => h.state.config,
+    getBookData: () => h.state.bookData,
+    setConfig: (_key: string, patch: Partial<typeof h.state.config>) => {
+      h.state.config = { ...h.state.config, ...patch };
+    },
     saveConfig: h.saveConfigMock,
   }),
   // Named export consumed by the hook for unmount-time best-effort flush.
@@ -62,6 +74,10 @@ vi.mock('@/store/settingsStore', () => ({
 }));
 
 import { useProgressAutoSave } from '@/app/reader/hooks/useProgressAutoSave';
+import { eventDispatcher } from '@/utils/event';
+import { getPositionTime } from '@/utils/positionTime';
+import { CFI } from '@/libs/document';
+import { buildFeedBookUrl } from '@/services/rss/feedBookUrl';
 
 const flushDebouncedSave = async () => {
   await act(async () => {
@@ -99,6 +115,7 @@ beforeEach(() => {
   h.state.config = { location: 'cfi-loc', updatedAt: 1000 };
   h.state.progress = { location: 'cfi-loc' };
   h.state.previewMode = false;
+  h.state.bookData = null;
   setVisibility('visible');
 });
 
@@ -135,6 +152,25 @@ describe('useProgressAutoSave', () => {
     await flushDebouncedSave();
 
     expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('saves while page turns keep coming, as a killed app gets no chance to', async () => {
+    // Every turn puts the save off again, and nothing fires when the app is
+    // killed in the foreground: the book reopened where the turns began.
+    const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+    await flushDebouncedSave();
+
+    for (let turn = 1; turn <= 10; turn++) {
+      h.state.config = { location: `cfi-turn-${turn}`, updatedAt: 1000 };
+      h.state.progress = { location: `cfi-turn-${turn}` };
+      rerender();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700);
+      });
+    }
+
+    const saved = h.saveConfigMock.mock.calls.map(([, , config]) => config.location);
+    expect(saved).toEqual(['cfi-turn-8']);
   });
 
   test('saves when applyRemoteProgress moves the view to a newer remote location', async () => {
@@ -197,6 +233,27 @@ describe('useProgressAutoSave', () => {
     expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
   });
 
+  // #7041: the close-time cloud push asks for this save first, so the push
+  // carries the updatedAt of the position it sends.
+  test('flush-progress-save persists a moved position at once', async () => {
+    const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+    await flushDebouncedSave();
+
+    h.state.config = { location: 'cfi-loc-back', updatedAt: 1000 };
+    h.state.progress = { location: 'cfi-loc-back' };
+    rerender();
+
+    await act(async () => {
+      await eventDispatcher.dispatch('flush-progress-save', { bookKey: 'h2-view1' });
+    });
+    expect(h.saveConfigMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await eventDispatcher.dispatch('flush-progress-save', { bookKey: 'h1-view1' });
+    });
+    expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+  });
+
   test('does not double-write: a debounced save then a background flush persists once', async () => {
     const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
     await flushDebouncedSave();
@@ -230,5 +287,145 @@ describe('useProgressAutoSave', () => {
     await backgroundApp();
 
     expect(h.saveConfigMock).not.toHaveBeenCalled();
+  });
+
+  test('keeps the time a page was turned to apart from what else is saved (#9374)', async () => {
+    const page = 'epubcfi(/6/8!/4,/20/1:247,/30/1:323)';
+    const largerFont = 'epubcfi(/6/8!/4,/18/1:0,/24/1:50)';
+    const nextPage = 'epubcfi(/6/8!/4,/30/1:323,/44/1:12)';
+    const show = async (location: string) => {
+      h.state.config = { ...h.state.config, location };
+      h.state.progress = { location };
+      rerender();
+      await flushDebouncedSave();
+    };
+    h.state.config = { location: page, updatedAt: 1000 };
+    h.state.progress = { location: page };
+    const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+    await flushDebouncedSave();
+    expect(h.state.config.positionTime).toEqual({ location: page, at: 1000 });
+
+    await show(largerFont);
+    expect(h.saveConfigMock).toHaveBeenCalledTimes(1);
+    expect(h.state.config.positionTime).toEqual({ location: page, at: 1000 });
+
+    const before = Date.now();
+    await show(nextPage);
+    expect(h.state.config.positionTime?.location).toBe(nextPage);
+    expect(h.state.config.positionTime?.at).toBeGreaterThanOrEqual(before);
+    expect(h.saveConfigMock.mock.calls.at(-1)?.[2]).toMatchObject({
+      positionTime: h.state.config.positionTime,
+    });
+  });
+
+  // Else a feed opens at its first page the next time (#9348).
+  test('keeps the page read here when a synced place is in an article that is not', async () => {
+    const own = { location: CFI.fake.fromIndex(12), at: 500 };
+    const synced = [CFI.fake.fromIndex(19), CFI.fake.fromIndex(20)] as const;
+    h.state.bookData = {
+      book: { url: buildFeedBookUrl('https://example.org/feed.xml') },
+      bookDoc: { sections: [{ id: '12' }] },
+    };
+    // From the library sync, before the feed opens.
+    h.state.config = { location: synced[0], updatedAt: 1000, positionTime: own };
+    const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+    expect(h.state.config.positionTime).toEqual(own);
+
+    // From the reader's own sync.
+    h.state.config = { ...h.state.config, location: synced[1] };
+    h.state.progress = { location: own.location };
+    rerender();
+    await flushDebouncedSave();
+    expect(h.saveConfigMock.mock.calls.at(-1)?.[2]).toMatchObject({
+      location: synced[1],
+      positionTime: own,
+    });
+  });
+});
+
+test('marks the page a book never read here opens at, until another one is turned to', async () => {
+  const first = 'epubcfi(/6/2!/4,/2,/6)';
+  const next = 'epubcfi(/6/2!/4,/8,/12)';
+  h.state.config = { updatedAt: 0 };
+  h.state.progress = null;
+  const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+  const show = (location: string) => {
+    h.state.config = { ...h.state.config, location };
+    h.state.progress = { location };
+    rerender();
+  };
+  // At once: the first pull can come before the save.
+  show(first);
+  expect(h.state.config.positionTime).toMatchObject({ location: first, isFirst: true });
+  await flushDebouncedSave();
+  expect(h.saveConfigMock.mock.calls.at(-1)?.[2]).toMatchObject({
+    positionTime: { location: first, isFirst: true },
+  });
+
+  for (const location of [next, first]) {
+    show(location);
+    await flushDebouncedSave();
+    expect(h.state.config.positionTime).toEqual({ location, at: expect.any(Number) });
+  }
+});
+
+test('takes that mark off when the reader turns away and back before a save', async () => {
+  const first = 'epubcfi(/6/2!/4,/2,/6)';
+  h.state.config = { updatedAt: 0 };
+  h.state.progress = null;
+  const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+  for (const location of [first, 'epubcfi(/6/2!/4,/8,/12)', first]) {
+    h.state.config = { ...h.state.config, location };
+    h.state.progress = { location };
+    rerender();
+  }
+  await flushDebouncedSave();
+  expect(h.state.config.positionTime).toEqual({ location: first, at: expect.any(Number) });
+});
+
+// KOSync compares it with the time of the server's place (#9374).
+test('gives the first page no time until it is saved', async () => {
+  const first = 'epubcfi(/6/2!/4,/2,/6)';
+  h.state.config = { updatedAt: 0 };
+  h.state.progress = null;
+  const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+  h.state.config = { ...h.state.config, location: first };
+  h.state.progress = { location: first };
+  rerender();
+  expect(getPositionTime(h.state.config)).toBeFalsy();
+  const before = Date.now();
+  await flushDebouncedSave();
+  expect(getPositionTime(h.state.config)).toBeGreaterThanOrEqual(before);
+  expect(h.state.config.positionTime?.isFirst).toBe(true);
+});
+
+// A setting saved, or the book closed, right after it opened.
+test('gives a first page saved without a time the time of its config', () => {
+  const location = 'epubcfi(/6/2!/4,/2,/6)';
+  const positionTime = { location, at: 0, isFirst: true } as const;
+  h.state.config = { updatedAt: 1000, location, positionTime };
+  h.state.progress = { location };
+  renderHook(() => useProgressAutoSave('h1-view1'));
+  expect(h.state.config.positionTime).toEqual({ location, at: 1000, isFirst: true });
+});
+
+test('saves that the mark is off when the reader is back on the saved page', async () => {
+  const first = 'epubcfi(/6/2!/4,/2,/6)';
+  h.state.config = { updatedAt: 0 };
+  h.state.progress = null;
+  const { rerender } = renderHook(() => useProgressAutoSave('h1-view1'));
+  const show = (location: string) => {
+    h.state.config = { ...h.state.config, location };
+    h.state.progress = { location };
+    rerender();
+  };
+  show(first);
+  await flushDebouncedSave();
+  show('epubcfi(/6/2!/4,/8,/12)');
+  show(first);
+  await flushDebouncedSave();
+  expect(h.saveConfigMock.mock.calls.at(-1)?.[2]).toHaveProperty('positionTime', {
+    location: first,
+    at: expect.any(Number),
   });
 });

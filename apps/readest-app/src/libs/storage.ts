@@ -2,6 +2,7 @@ import { getAPIBaseUrl, isWebAppPlatform } from '@/services/environment';
 import { AppService } from '@/types/system';
 import { getUserID } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
+import { getPathFilename } from '@/utils/path';
 import {
   tauriUpload,
   tauriDownload,
@@ -19,6 +20,12 @@ const API_ENDPOINTS = {
   list: getAPIBaseUrl() + '/storage/list',
   purge: getAPIBaseUrl() + '/storage/purge',
 };
+
+// Manage Storage waits for these. On a poor connection a reply can take over ten
+// seconds, and one that never comes kept the page on its placeholders.
+const LIST_TIMEOUT_MS = 30_000;
+// The server deletes up to 100 files before it answers.
+const PURGE_TIMEOUT_MS = 60_000;
 
 export const createProgressHandler = (
   totalFiles: number,
@@ -128,13 +135,19 @@ export const batchGetDownloadUrls = async (files: { lfp: string; cfp: string }[]
     }
     const filePaths = files.map((file) => file.cfp);
     const fileKeys = filePaths.map((path) => `${userId}/${path}`);
-    const response = await fetchWithAuth(`${API_ENDPOINTS.download}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    // The library adds pulled books after their covers: without a timeout, one
+    // stalled request stopped it there.
+    const response = await fetchWithAuth(
+      `${API_ENDPOINTS.download}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileKeys }),
       },
-      body: JSON.stringify({ fileKeys }),
-    });
+      15000,
+    );
 
     const { downloadUrls } = await response.json();
     return files.map((file) => {
@@ -160,6 +173,8 @@ type DownloadFileParams = {
   singleThreaded?: boolean;
   skipSslVerification?: boolean;
   onProgress?: ProgressHandler;
+  /** Cancels it. Only the apps can. */
+  signal?: AbortSignal;
 };
 
 export const downloadFile = async ({
@@ -171,6 +186,7 @@ export const downloadFile = async ({
   singleThreaded,
   skipSslVerification,
   onProgress,
+  signal,
 }: DownloadFileParams) => {
   try {
     let downloadUrl = url;
@@ -196,12 +212,17 @@ export const downloadFile = async ({
     }
 
     if (isWebAppPlatform()) {
-      const { headers: responseHeaders, blob } = await webDownload(
-        downloadUrl,
-        onProgress,
-        headers,
-      );
-      await appService.writeFile(dst, 'None', await blob.arrayBuffer());
+      const {
+        headers: responseHeaders,
+        blob,
+        dispose,
+      } = await webDownload(downloadUrl, onProgress, headers);
+      try {
+        // A File wrapper copies nothing: OPFS storage streams it from the download.
+        await appService.writeFile(dst, 'None', new File([blob], getPathFilename(dst)));
+      } finally {
+        await dispose();
+      }
       return responseHeaders;
     } else {
       return await tauriDownload(
@@ -212,6 +233,7 @@ export const downloadFile = async ({
         undefined,
         singleThreaded,
         skipSslVerification,
+        signal,
       );
     }
   } catch (error) {
@@ -232,10 +254,10 @@ export const deleteFile = async (filePath: string) => {
       method: 'DELETE',
     });
   } catch (error) {
-    // Best-effort cloud cleanup: removing the remote copy is non-critical and
-    // callers dispatch this without awaiting, so throwing here surfaces as an
-    // unhandled promise rejection (Sentry READEST-5). Log and swallow instead.
+    // Already gone, which is what the caller asked for.
+    if (error instanceof Error && error.message === 'File not found') return;
     console.warn('File deletion failed:', error);
+    throw error;
   }
 };
 
@@ -254,9 +276,7 @@ export interface StorageStats {
 
 export const getStorageStats = async (): Promise<StorageStats> => {
   try {
-    const response = await fetchWithAuth(API_ENDPOINTS.stats, {
-      method: 'GET',
-    });
+    const response = await fetchWithAuth(API_ENDPOINTS.stats, { method: 'GET' }, LIST_TIMEOUT_MS);
 
     return await response.json();
   } catch (error) {
@@ -273,6 +293,8 @@ export interface FileRecord {
   replica_id: string | null;
   created_at: string;
   updated_at: string | null;
+  // The title of the user's book with this hash; absent from older servers.
+  book_title?: string | null;
 }
 
 export interface ListFilesParams {
@@ -307,15 +329,34 @@ export const listFiles = async (params?: ListFilesParams): Promise<ListFilesResp
       ? `${API_ENDPOINTS.list}?${queryParams.toString()}`
       : API_ENDPOINTS.list;
 
-    const response = await fetchWithAuth(url, {
-      method: 'GET',
-    });
+    const response = await fetchWithAuth(url, { method: 'GET' }, LIST_TIMEOUT_MS);
 
     return await response.json();
   } catch (error) {
     console.error('List files failed:', error);
     throw new Error('List files failed');
   }
+};
+
+// Every file a listing matches, one page of the route's largest size at a time.
+// Sorted by key, which is unique, so no row moves between pages as they load.
+export const listAllFiles = async (
+  params: Pick<ListFilesParams, 'bookHash' | 'search'>,
+): Promise<FileRecord[]> => {
+  const files = new Map<string, FileRecord>();
+  for (let page = 1, totalPages = 1; page <= totalPages; page++) {
+    const result = await listFiles({
+      ...params,
+      page,
+      pageSize: 1000,
+      sortBy: 'file_key',
+      sortOrder: 'asc',
+    });
+    // Each page also carries the rest of its books' files; keep each file once.
+    for (const file of result.files ?? []) files.set(file.file_key, file);
+    totalPages = result.totalPages ?? 0;
+  }
+  return [...files.values()];
 };
 
 interface PurgeFilesResult {
@@ -329,9 +370,8 @@ export const purgeFiles = async (
   filePathsOrKeys: string[],
   isFileKeys = false,
 ): Promise<PurgeFilesResult> => {
+  let fileKeys: string[] = [];
   try {
-    let fileKeys: string[];
-
     if (isFileKeys) {
       fileKeys = filePathsOrKeys;
     } else {
@@ -342,16 +382,30 @@ export const purgeFiles = async (
       fileKeys = filePathsOrKeys.map((path) => `${userId}/${path}`);
     }
 
-    const response = await fetchWithAuth(API_ENDPOINTS.purge, {
-      method: 'DELETE',
-      headers: {
-        'Content-Type': 'application/json',
+    const response = await fetchWithAuth(
+      API_ENDPOINTS.purge,
+      {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileKeys }),
       },
-      body: JSON.stringify({ fileKeys }),
-    });
+      PURGE_TIMEOUT_MS,
+    );
 
-    return await response.json();
+    // Files that are already gone count as deleted, such as the ones a delete
+    // removed before it timed out.
+    const result: PurgeFilesResult = await response.json();
+    const isGone = (file: { error: string }) => file.error === 'File not found or already deleted';
+    const success = [...result.success, ...result.failed.filter(isGone).map((f) => f.fileKey)];
+    const failed = result.failed.filter((file) => !isGone(file));
+    return { success, failed, deletedCount: success.length, failedCount: failed.length };
   } catch (error) {
+    // The server's answer when all of them are gone.
+    if (error instanceof Error && error.message === 'No matching files found') {
+      return { success: fileKeys, failed: [], deletedCount: fileKeys.length, failedCount: 0 };
+    }
     console.error('Purge files failed:', error);
     throw new Error('Purge files failed');
   }

@@ -27,12 +27,22 @@ const NATIVE_KEY_LABELS: Record<string, string> = {
   VolumeDown: _('Volume Down'),
   PencilDoubleTap: _('Pencil Double Tap'),
   PencilSqueeze: _('Pencil Squeeze'),
+  PenSqueeze: _('Pen Squeeze'),
+  PenSlideUp: _('Pen Slide Up'),
+  PenSlideDown: _('Pen Slide Down'),
 };
 
-// Apple Pencil gestures forwarded by the iOS native bridge (#5501). They ride
-// the native-key channel but must not trigger media-key interception, which
-// claims MPRemoteCommandCenter and affects Now Playing (see usePagination).
-const PENCIL_NATIVE_KEYS = new Set(['PencilDoubleTap', 'PencilSqueeze']);
+// Stylus gestures forwarded by the native bridge. Apple Pencil comes from the
+// iOS bridge (#5501); Pen* gestures come from Android pen engines (#7875). They
+// ride the native-key channel but must not trigger media-key interception,
+// which claims MPRemoteCommandCenter and affects Now Playing (see usePagination).
+const PENCIL_NATIVE_KEYS = new Set([
+  'PencilDoubleTap',
+  'PencilSqueeze',
+  'PenSqueeze',
+  'PenSlideUp',
+  'PenSlideDown',
+]);
 
 export const isPencilNativeKey = (id: string): boolean => PENCIL_NATIVE_KEYS.has(id);
 
@@ -48,6 +58,35 @@ const DOM_KEY_LABELS: Record<string, string> = {
   MediaTrackNext: _('Media Next'),
   MediaTrackPrevious: _('Media Previous'),
   MediaPlayPause: _('Media Play/Pause'),
+};
+
+// Labels for the Web Gamepad API's standard layout: buttons by index, then
+// each stick axis by direction.
+const GAMEPAD_LABELS: Record<string, string> = {
+  Button0: _('Button A'),
+  Button1: _('Button B'),
+  Button2: _('Button X'),
+  Button3: _('Button Y'),
+  Button4: _('Left Bumper'),
+  Button5: _('Right Bumper'),
+  Button6: _('Left Trigger'),
+  Button7: _('Right Trigger'),
+  Button8: _('Select Button'),
+  Button9: _('Start Button'),
+  Button10: _('Left Stick Press'),
+  Button11: _('Right Stick Press'),
+  Button12: _('D-pad Up'),
+  Button13: _('D-pad Down'),
+  Button14: _('D-pad Left'),
+  Button15: _('D-pad Right'),
+  'Axis0-': _('Left Stick Left'),
+  'Axis0+': _('Left Stick Right'),
+  'Axis1-': _('Left Stick Up'),
+  'Axis1+': _('Left Stick Down'),
+  'Axis2-': _('Right Stick Left'),
+  'Axis2+': _('Right Stick Right'),
+  'Axis3-': _('Right Stick Up'),
+  'Axis3+': _('Right Stick Down'),
 };
 
 const DOM_MODIFIERS = [
@@ -70,6 +109,16 @@ export const normalizeNativeKey = (name: string): KeyBinding => ({
   source: 'native',
   id: name,
   label: NATIVE_KEY_LABELS[name] ?? name,
+});
+
+/**
+ * Normalize a gamepad input from `useGamepad` into a `KeyBinding`. Only the
+ * standard layout says which physical control an index is.
+ */
+export const normalizeGamepadInput = (id: string, standard: boolean): KeyBinding => ({
+  source: 'gamepad',
+  id,
+  label: (standard && GAMEPAD_LABELS[id]) || id,
 });
 
 /** True while the recorder is seeing a modifier press, before the chord's main key. */

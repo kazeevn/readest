@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { Book } from '@/types/book';
@@ -60,6 +61,14 @@ describe('TaggingModal', () => {
     expect(tag('Classic').getAttribute('aria-checked')).toBe('true');
     expect(tag('Sci-Fi').getAttribute('aria-checked')).toBe('mixed');
     expect(tag('Horror').getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('reads the tags of a selected book once to set all the checkboxes', () => {
+    const readTags = vi.fn(() => ['Classic', 'Sci-Fi']);
+    Object.defineProperty(books[0], 'tags', { get: readTags });
+    renderModal();
+    // One read lists the library's tags, the other counts them in the selection.
+    expect(readTags).toHaveBeenCalledTimes(2);
   });
 
   it('changes the tags of the selected books on confirm', () => {

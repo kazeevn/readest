@@ -1,29 +1,61 @@
 'use client';
 
-import { useState, useRef, useEffect, useCallback, useImperativeHandle, forwardRef } from 'react';
+import dynamic from 'next/dynamic';
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  useImperativeHandle,
+  useMemo,
+  forwardRef,
+} from 'react';
+import { vocabularyLang } from '@/services/vocabulary/entry';
 import { createPortal } from 'react-dom';
 import { useReaderStore } from '@/store/readerStore';
-import { useBookProgress } from '@/store/readerProgressStore';
+import { useBookProgressValue } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useThemeStore } from '@/store/themeStore';
 import {
   RSVPController,
   RsvpStartChoice,
+  RsvpState,
   RsvpStopPosition,
   buildRsvpExitConfigUpdate,
 } from '@/services/rsvp';
 import { eventDispatcher } from '@/utils/event';
 import { buildRsvpTtsSpeakDetail } from './rsvpTts';
+import { getTextElement } from '@/utils/node';
 import { getBaseFontFamily } from '@/utils/style';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useScreenWakeLock } from '@/hooks/useScreenWakeLock';
 import { BookNote, PageInfo } from '@/types/book';
 import { TOCItem } from '@/libs/document';
 import { Insets } from '@/types/misc';
+import { FoliateView } from '@/types/view';
 import { initJieba } from '@/utils/jieba';
-import RSVPOverlay from './RSVPOverlay';
-import RSVPStartDialog from './RSVPStartDialog';
+import RSVPInPage from './RSVPInPage';
+import type { RsvpPositionDetail } from '../ReadingStatsTracker';
+
+// Shown only while speed reading, so their code (the overlay brings the dictionary) loads then.
+const RSVPOverlay = dynamic(() => import('./RSVPOverlay'), { ssr: false });
+const RSVPStartDialog = dynamic(() => import('./RSVPStartDialog'), { ssr: false });
+
+const IN_PAGE_KEY = 'readest_rsvp_in_page';
+const PDF_TEXT_PROBE_PAGES = 10;
+
+// A scanned PDF has no text layer. Look at the next few pages before starting,
+// instead of turning through every page of it looking for words.
+const pdfHasText = async (view: FoliateView) => {
+  const start = view.renderer.primaryIndex;
+  for (const section of view.book.sections.slice(start, start + PDF_TEXT_PROBE_PAGES)) {
+    const doc = await section.createDocument();
+    if (doc.querySelector('.textLayer')?.textContent?.trim()) return true;
+  }
+  return false;
+};
 
 interface RSVPControlProps {
   bookKey: string;
@@ -169,9 +201,7 @@ const expandRangeToSentence = (range: Range, doc: Document): Range => {
   const sentenceRange = doc.createRange();
 
   // Get the text content around the range
-  const container = range.commonAncestorContainer;
-  const parentElement =
-    container.nodeType === Node.TEXT_NODE ? container.parentElement : (container as Element);
+  const parentElement = getTextElement(range.commonAncestorContainer);
 
   if (!parentElement) return range;
 
@@ -252,7 +282,7 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
   ref,
 ) {
   const _ = useTranslation();
-  const { envConfig } = useEnv();
+  const { envConfig, appService } = useEnv();
   const settings = useSettingsStore((s) => s.settings);
   const setSettingsDialogOpen = useSettingsStore((s) => s.setSettingsDialogOpen);
   const setSettingsDialogBookKey = useSettingsStore((s) => s.setSettingsDialogBookKey);
@@ -282,6 +312,23 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
   // TTS currently playing (vs paused). Drives the RSVP transport button's icon
   // when read-along is engaged so play/pause maps to the audio (slice, #3235).
   const [ttsPlaying, setTtsPlaying] = useState(false);
+  const [rsvpPlaying, setRsvpPlaying] = useState(false);
+  // Show the words in the page instead of the full-screen overlay (#8182).
+  const [inPage, setInPage] = useState(() => {
+    try {
+      return localStorage.getItem(IN_PAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const updateInPage = useCallback((on: boolean) => {
+    setInPage(on);
+    try {
+      localStorage.setItem(IN_PAGE_KEY, on ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   useImperativeHandle(ref, () => ({ ttsSyncStatus }), [ttsSyncStatus]);
   const controllerRef = useRef<RSVPController | null>(null);
@@ -365,9 +412,9 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
   // Listen for RSVP start events
   useEffect(() => {
     const handleRSVPStart = (event: CustomEvent) => {
-      const { bookKey: rsvpBookKey, selectionText } = event.detail;
+      const { bookKey: rsvpBookKey } = event.detail;
       if (bookKey !== rsvpBookKey) return;
-      handleStart(selectionText);
+      return handleStart();
     };
 
     const handleRSVPStop = (event: CustomEvent) => {
@@ -631,11 +678,68 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
   useEffect(() => {
     if (!isActive) return;
     if (!controllerRef.current) return;
-    if (getBookData(bookKey)?.isFixedLayout) return;
-    syncStateRef.current.following = true;
-    syncStateRef.current.lastSequenceSeen = -Infinity;
+    // Fixed layout never follows (D7), but still needs the replayed playback
+    // state so ttsActive/ttsPlaying match the live session.
+    if (!getBookData(bookKey)?.isFixedLayout) {
+      syncStateRef.current.following = true;
+      syncStateRef.current.lastSequenceSeen = -Infinity;
+    }
     eventDispatcher.dispatch('tts-sync-request', { bookKey });
   }, [isActive, bookKey, getBookData]);
+
+  // Nobody touches the screen during speed reading, so the system timeout
+  // would turn it off mid-session. Keep it on while words are advancing
+  // (RSVP's own timer, or TTS while read-along drives it). Skipped when
+  // Keep Screen Awake already holds the lock: on iOS both would share one
+  // app-wide idle timer, and releasing ours would undo the setting.
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!isActive || !controller) return;
+    const handleStateChange = (e: Event) =>
+      setRsvpPlaying((e as CustomEvent<RsvpState>).detail.playing);
+    setRsvpPlaying(!!controller.currentState.playing);
+    controller.addEventListener('rsvp-state-change', handleStateChange);
+    return () => {
+      controller.removeEventListener('rsvp-state-change', handleStateChange);
+      setRsvpPlaying(false);
+    };
+  }, [isActive]);
+
+  // Reading statistics: RSVP reads on over a page that doesn't turn, so tell
+  // ReadingStatsTracker where in the book each word shown is. A fixed-layout
+  // page is a section of its own, which the view turns to.
+  useEffect(() => {
+    const controller = controllerRef.current;
+    const view = getView(bookKey);
+    if (!isActive || !controller || !view || getBookData(bookKey)?.isFixedLayout) return;
+    const report = () => {
+      const { words, currentIndex } = controller.currentState;
+      const word = words[currentIndex];
+      if (word?.docIndex === undefined) return;
+      const fractions = view.getSectionFractions();
+      const start = fractions[word.docIndex] ?? 0;
+      const end = fractions[word.docIndex + 1] ?? start;
+      const detail: RsvpPositionDetail = {
+        bookKey,
+        fraction: start + ((end - start) * currentIndex) / words.length,
+        word: `${word.docIndex}:${currentIndex}`,
+        text: controller.currentChunkIndices.map((i) => words[i]?.text).join(' '),
+      };
+      eventDispatcher.dispatch('rsvp-position', detail);
+    };
+    report();
+    controller.addEventListener('rsvp-state-change', report);
+    return () => {
+      controller.removeEventListener('rsvp-state-change', report);
+      eventDispatcher.dispatch('rsvp-position', { bookKey } satisfies RsvpPositionDetail);
+    };
+  }, [bookKey, getBookData, getView, isActive]);
+  const speedReadingPlaying = isActive && (ttsActive ? ttsPlaying : rsvpPlaying);
+  useScreenWakeLock(
+    speedReadingPlaying && !settings.screenWakeLock,
+    appService?.hasWindow,
+    appService?.isIOSApp,
+  );
 
   // One-time-per-session decouple toast: the first time following drops while
   // TTS still plays, tell the user once. Reset when following re-engages so a
@@ -655,116 +759,113 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
     }
   }, [ttsSyncStatus, _]);
 
-  const handleStart = useCallback(
-    (selectionText?: string) => {
-      // RSVP can be started from the menu or the keyboard shortcut (#4473);
-      // ignore a repeat trigger while a session is already active so it does
-      // not re-open the start dialog over the running overlay.
-      if (controllerRef.current?.currentState.active) return;
+  const handleStart = useCallback(async () => {
+    // RSVP can be started from the menu or the keyboard shortcut (#4473);
+    // ignore a repeat trigger while a session is already active so it does
+    // not re-open the start dialog over the running overlay.
+    if (controllerRef.current?.currentState.active) return;
 
-      const view = getView(bookKey);
-      const bookData = getBookData(bookKey);
-      const progress = getProgress(bookKey);
+    const view = getView(bookKey);
+    const bookData = getBookData(bookKey);
+    const progress = getProgress(bookKey);
 
-      if (!view || !bookData || !bookData.book) {
-        eventDispatcher.dispatch('toast', {
-          message: _('Unable to start RSVP'),
-          type: 'error',
-        });
+    if (!view || !bookData || !bookData.book) {
+      eventDispatcher.dispatch('toast', {
+        message: _('Unable to start RSVP'),
+        type: 'error',
+      });
+      return;
+    }
+
+    if (bookData.book.format === 'PDF' && !(await pdfHasText(view))) {
+      eventDispatcher.dispatch('toast', {
+        message: _('This PDF has no text to read'),
+        type: 'info',
+      });
+      return;
+    }
+
+    // Remove any existing RSVP highlight when starting new session
+    removeRsvpHighlight();
+
+    const primaryLanguage = bookData.book.primaryLanguage;
+
+    // Create controller if not exists
+    if (!controllerRef.current) {
+      controllerRef.current = new RSVPController(view, bookKey, primaryLanguage);
+    } else {
+      controllerRef.current.setPrimaryLanguage(primaryLanguage);
+    }
+    // A restart can be in another section than the last session ended in.
+    rsvpSectionRef.current = view.renderer.primaryIndex;
+    rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
+
+    const controller = controllerRef.current;
+
+    // Reuse a live TTS session: start externally-driven so the get-ready
+    // countdown is skipped and RSVP locks straight onto the spoken word (the
+    // engage-on-entry effect replays the current position). Set explicitly
+    // both ways so a session that ended since the last start re-enables the
+    // countdown. handleStart only runs when RSVP isn't already active.
+    const ttsSessionActive = ttsSessionActiveRef.current;
+    controller.setExternallyDriven(ttsSessionActive);
+
+    // For Chinese books, preload jieba-wasm so that the synchronous word
+    // extractor can use it. Done before requestStart() so the loader has
+    // the dialog's interaction time to fetch ~3.8MB of WASM.
+    if (primaryLanguage?.toLowerCase().startsWith('zh')) {
+      initJieba().catch((e) => {
+        console.warn('Failed to initialize jieba-wasm; falling back to Intl.Segmenter:', e);
+      });
+    }
+
+    // Seed localStorage from cloud-synced BookConfig so a fresh cross-device
+    // rsvpPosition can override a stale local entry. seedPosition guards against
+    // a corrupt synced pair (rsvpPosition.cfi in a different chapter than location).
+    const config = getConfig(bookKey);
+    const configPos = config?.rsvpPosition;
+    if (configPos) {
+      controller.seedPosition(configPos, config?.location ?? progress?.location ?? null);
+    }
+
+    // Set current CFI for position tracking
+    if (progress?.location) {
+      controller.setCurrentCfi(progress.location);
+    }
+
+    // Handle start choice event
+    const handleStartChoice = (e: Event) => {
+      const choice = (e as CustomEvent<RsvpStartChoice>).detail;
+      setStartChoice(choice);
+
+      // Reusing a live TTS session: don't prompt where to start — the
+      // engage-on-entry sync overrides the start position anyway, so begin
+      // immediately (externally driven, no countdown) and let RSVP lock onto
+      // the spoken word.
+      if (ttsSessionActive) {
+        controller.startFromCurrentPosition();
+        setIsActive(true);
         return;
       }
 
-      // Remove any existing RSVP highlight when starting new session
-      removeRsvpHighlight();
-
-      // Check if format is supported (not PDF)
-      if (bookData.book.format === 'PDF') {
-        eventDispatcher.dispatch('toast', {
-          message: _('RSVP not supported for PDF'),
-          type: 'warning',
-        });
-        return;
-      }
-
-      const primaryLanguage = bookData.book.primaryLanguage;
-
-      // Create controller if not exists
-      if (!controllerRef.current) {
-        controllerRef.current = new RSVPController(view, bookKey, primaryLanguage);
-        rsvpSectionRef.current = view.renderer.primaryIndex;
-        rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
+      // If there's a saved position or selection, show dialog for user to choose
+      if (choice.hasSavedPosition || choice.hasSelection) {
+        setShowStartDialog(true);
       } else {
-        controllerRef.current.setPrimaryLanguage(primaryLanguage);
+        // No saved position or selection - start from current page position
+        controller.startFromCurrentPosition();
+        setIsActive(true);
       }
+    };
 
-      const controller = controllerRef.current;
+    controller.addEventListener('rsvp-start-choice', handleStartChoice);
+    controller.requestStart();
 
-      // Reuse a live TTS session: start externally-driven so the get-ready
-      // countdown is skipped and RSVP locks straight onto the spoken word (the
-      // engage-on-entry effect replays the current position). Set explicitly
-      // both ways so a session that ended since the last start re-enables the
-      // countdown. handleStart only runs when RSVP isn't already active.
-      const ttsSessionActive = ttsSessionActiveRef.current;
-      controller.setExternallyDriven(ttsSessionActive);
-
-      // For Chinese books, preload jieba-wasm so that the synchronous word
-      // extractor can use it. Done before requestStart() so the loader has
-      // the dialog's interaction time to fetch ~3.8MB of WASM.
-      if (primaryLanguage?.toLowerCase().startsWith('zh')) {
-        initJieba().catch((e) => {
-          console.warn('Failed to initialize jieba-wasm; falling back to Intl.Segmenter:', e);
-        });
-      }
-
-      // Seed localStorage from cloud-synced BookConfig so a fresh cross-device
-      // rsvpPosition can override a stale local entry. seedPosition guards against
-      // a corrupt synced pair (rsvpPosition.cfi in a different chapter than location).
-      const config = getConfig(bookKey);
-      const configPos = config?.rsvpPosition;
-      if (configPos) {
-        controller.seedPosition(configPos, config?.location ?? progress?.location ?? null);
-      }
-
-      // Set current CFI for position tracking
-      if (progress?.location) {
-        controller.setCurrentCfi(progress.location);
-      }
-
-      // Handle start choice event
-      const handleStartChoice = (e: Event) => {
-        const choice = (e as CustomEvent<RsvpStartChoice>).detail;
-        setStartChoice(choice);
-
-        // Reusing a live TTS session: don't prompt where to start — the
-        // engage-on-entry sync overrides the start position anyway, so begin
-        // immediately (externally driven, no countdown) and let RSVP lock onto
-        // the spoken word.
-        if (ttsSessionActive) {
-          controller.startFromCurrentPosition();
-          setIsActive(true);
-          return;
-        }
-
-        // If there's a saved position or selection, show dialog for user to choose
-        if (choice.hasSavedPosition || choice.hasSelection) {
-          setShowStartDialog(true);
-        } else {
-          // No saved position or selection - start from current page position
-          controller.startFromCurrentPosition();
-          setIsActive(true);
-        }
-      };
-
-      controller.addEventListener('rsvp-start-choice', handleStartChoice);
-      controller.requestStart(selectionText);
-
-      // Clean up listener after handling
-      setTimeout(() => {
-        controller.removeEventListener('rsvp-start-choice', handleStartChoice);
-      }, 100);
-    },
-    [_, bookKey, getBookData, getConfig, getProgress, getView, removeRsvpHighlight],
-  );
+    // Clean up listener after handling
+    setTimeout(() => {
+      controller.removeEventListener('rsvp-start-choice', handleStartChoice);
+    }, 100);
+  }, [_, bookKey, getBookData, getConfig, getProgress, getView, removeRsvpHighlight]);
 
   const handleStartDialogSelect = useCallback(
     (option: 'beginning' | 'saved' | 'current' | 'selection') => {
@@ -790,6 +891,8 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
             if (progress?.location) {
               controller.setCurrentCfi(progress.location);
             }
+            rsvpSectionRef.current = view.renderer.primaryIndex;
+            rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
             controller.start();
             setIsActive(true);
           }, 500);
@@ -827,12 +930,22 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
           setIsActive(true);
           break;
         }
-        case 'selection':
-          if (startChoice?.selectionText) {
-            controller.startFromSelection(startChoice.selectionText);
+        case 'selection': {
+          // Text selected in the next chapter goes there first, as Resume does,
+          // and the handler above shows Speed Reading once it has.
+          let elsewhere = false;
+          const onNavigate = (e: Event) => {
+            elsewhere = true;
+            handleNavigateToResume(e);
+          };
+          controller.addEventListener('rsvp-navigate-to-resume', onNavigate);
+          if (startChoice?.selectionRange) {
+            controller.startFromSelection(startChoice.selectionRange);
           }
-          setIsActive(true);
+          controller.removeEventListener('rsvp-navigate-to-resume', onNavigate);
+          if (!elsewhere) setIsActive(true);
           break;
+        }
       }
     },
     [bookKey, getProgress, getView, startChoice],
@@ -973,13 +1086,18 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
 
     removeRsvpHighlight();
 
-    if (view.renderer.atEnd) {
+    const indexBefore =
+      rsvpSectionRef.current >= 0 ? rsvpSectionRef.current : view.renderer.primaryIndex;
+
+    // A PDF page is a section, and a two-page spread shows two: the renderer is
+    // at its end on the last spread while the second page is still unread.
+    const atEnd = getBookData(bookKey)?.isFixedLayout
+      ? indexBefore + 1 >= view.book.sections.length
+      : view.renderer.atEnd;
+    if (atEnd) {
       controllerRef.current?.pause();
       return;
     }
-
-    const indexBefore =
-      rsvpSectionRef.current >= 0 ? rsvpSectionRef.current : view.renderer.primaryIndex;
 
     let cleanup: ReturnType<typeof setTimeout> | null = null;
 
@@ -1012,14 +1130,14 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
     // section after navigation (#detectPrimaryView), so nextSection() would re-navigate
     // to the already-current section and the onRelocate filter would discard the event.
     await view.renderer.goTo({ index: rsvpSectionRef.current + 1 });
-  }, [bookKey, getProgress, getView, removeRsvpHighlight]);
+  }, [bookKey, getBookData, getProgress, getView, removeRsvpHighlight]);
 
   // Get current chapter info — reactive subscription so the RSVP overlay's
-  // chapter pointer follows page turns. Reads from readerProgressStore.
-  const progress = useBookProgress(bookKey);
+  // chapter pointer follows the chapter; a turn within one re-renders nothing.
+  const sectionHref = useBookProgressValue(bookKey, (p) => p.sectionHref);
   const bookData = getBookData(bookKey);
   const chapters = bookData?.bookDoc?.toc || [];
-  const currentChapterHref = rsvpChapterHrefRef.current ?? progress?.sectionHref ?? null;
+  const currentChapterHref = rsvpChapterHrefRef.current ?? sectionHref ?? null;
 
   // Mirror the reader's font face/family settings on the RSVP word. The overlay
   // renders in the top document where the configured (and custom) fonts are
@@ -1029,6 +1147,19 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
 
   // Book language drives dictionary provider selection for context lookups (#4475).
   const dictionaryLang = bookData?.bookDoc?.metadata?.language as string | undefined;
+  const book = bookData?.book;
+  const vocabularyBook = useMemo(
+    () =>
+      book
+        ? {
+            lang: vocabularyLang(book.primaryLanguage),
+            hash: book.hash,
+            title: book.title,
+            author: book.author,
+          }
+        : undefined,
+    [book],
+  );
   const handleManageDictionary = useCallback(() => {
     // Open dictionary management OVER the RSVP overlay (RSVP stays open). The
     // settings dialog is raised above the overlay's z-[100] (see SettingsDialog),
@@ -1078,6 +1209,25 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
 
   const ttsRate = viewSettings?.ttsRate ?? 1;
 
+  const handleTogglePlay = useCallback(() => {
+    const controller = controllerRef.current;
+    const view = getView(bookKey);
+    if (!controller || !view) return;
+    const { words, currentIndex, playing } = controller.currentState;
+    const word = words[currentIndex];
+    const doc = view.renderer.getContents().find((c) => c.index === word?.docIndex)?.doc;
+    // In the page the reader can go elsewhere while paused. Once the word's
+    // document is gone, read on from where they are instead.
+    if (!playing && word?.range && word.range.startContainer.getRootNode() !== doc) {
+      const progress = getProgress(bookKey);
+      rsvpSectionRef.current = view.renderer.primaryIndex;
+      rsvpChapterHrefRef.current = progress?.sectionHref ?? null;
+      if (progress?.location) controller.setCurrentCfi(progress.location);
+      controller.startFromCurrentPosition();
+      return;
+    }
+    controller.togglePlayPause();
+  }, [bookKey, getProgress, getView]);
   // Use portal to render overlay at body level to avoid stacking context issues
   const portalContainer = typeof document !== 'undefined' ? document.body : null;
 
@@ -1096,9 +1246,23 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
           portalContainer,
         )}
 
+      {isActive && controllerRef.current && inPage && (
+        <RSVPInPage
+          bookKey={bookKey}
+          controller={controllerRef.current}
+          gridInsets={gridInsets}
+          playing={speedReadingPlaying}
+          onTogglePlay={ttsActive ? handleToggleTtsPlay : handleTogglePlay}
+          onShowOverlay={() => updateInPage(false)}
+          onClose={handleClose}
+          onRequestNextPage={handleRequestNextPage}
+        />
+      )}
+
       {/* RSVP Overlay - render via portal */}
       {isActive &&
         controllerRef.current &&
+        !inPage &&
         portalContainer &&
         createPortal(
           <RSVPOverlay
@@ -1108,6 +1272,7 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
             currentChapterHref={currentChapterHref}
             fontFamily={fontFamily}
             lang={dictionaryLang}
+            vocabularyBook={vocabularyBook}
             ttsSyncStatus={ttsSyncStatus}
             estimated={ttsEstimated}
             ttsActive={ttsActive}
@@ -1121,6 +1286,7 @@ const RSVPControl = forwardRef<RSVPControlHandle, RSVPControlProps>(function RSV
             onChapterSelect={handleChapterSelect}
             onRequestNextPage={handleRequestNextPage}
             onManageDictionary={handleManageDictionary}
+            onShowInPage={() => updateInPage(true)}
           />,
           portalContainer,
         )}

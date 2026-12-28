@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Saving an image to the Android gallery goes: ImageViewer -> NativeAppService ->
@@ -75,6 +76,10 @@ vi.mock('@/services/settingsService', () => ({
   saveSettings: vi.fn().mockResolvedValue(undefined),
 }));
 
+// The first import loads the whole module graph, which can take longer than a
+// test may (#9877).
+await import('@/services/nativeAppService');
+
 async function initAndroidService() {
   osTypeMock.mockReturnValue('android');
   vi.resetModules();
@@ -99,6 +104,17 @@ describe('NativeAppService.saveImageToGallery', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  test('writes a large image in pieces (#9565)', async () => {
+    const service = await initAndroidService();
+    const { writeFile } = await import('@tauri-apps/plugin-fs');
+    vi.mocked(writeFile).mockClear();
+
+    await service.saveImageToGallery('image.png', new ArrayBuffer(1024 * 1024 + 3), 'image/png');
+
+    const sizes = vi.mocked(writeFile).mock.calls.map(([, piece]) => (piece as Uint8Array).length);
+    expect(sizes).toEqual([1024 * 1024, 3]);
   });
 
   test('gives every saved image its own MediaStore display name', async () => {

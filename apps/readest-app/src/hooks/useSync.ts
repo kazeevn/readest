@@ -3,16 +3,19 @@ import { useRouter } from 'next/navigation';
 import { useEnv } from '@/context/EnvContext';
 import { useSyncContext } from '@/context/SyncContext';
 import { SyncData, SyncOp, SyncResult, SyncType } from '@/libs/sync';
+import { recordFlow } from '@/services/sync/dataFlow/log';
+import type { FlowDirection } from '@/services/sync/dataFlow/types';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useBookDataStore } from '@/store/bookDataStore';
+import { useLibraryStore } from '@/store/libraryStore';
 import { transformBookConfigFromDB } from '@/utils/transform';
 import { transformBookNoteFromDB } from '@/utils/transform';
 import { transformBookFromDB } from '@/utils/transform';
 import { DBBook, DBBookConfig, DBBookNote } from '@/types/records';
 import { Book, BookConfig, BookDataRecord, BookNote } from '@/types/book';
 import { navigateToLogin } from '@/utils/nav';
-import { useReaderStore } from '@/store/readerStore';
+import { useReadestSyncStore } from '@/store/readestSyncStore';
 
 const transformsFromDB = {
   books: transformBookFromDB,
@@ -54,6 +57,21 @@ export const countSyncedRecords = (
 ): number => {
   if (!records?.length) return 0;
   return records.filter((rec) => !rec.deleted_at && (type !== 'books' || !!rec.uploaded_at)).length;
+};
+
+const FLOW_KINDS = { books: 'books', configs: 'progress', notes: 'notes' } as const;
+
+// Book rows are metadata: their files are counted by the transfer manager.
+const recordCloudFlow = (
+  direction: FlowDirection,
+  type: SyncType,
+  count: number,
+  error?: string,
+) => {
+  if (type === 'stats') return;
+  const kind = FLOW_KINDS[type];
+  const entries = type === 'books' ? 0 : count;
+  recordFlow({ connector: 'readest-cloud', direction, kind, count: entries, error });
 };
 
 export const BOOKS_PULL_PAGE_SIZE = 1000;
@@ -111,9 +129,9 @@ export function useSync(bookKey?: string) {
   const router = useRouter();
   const { envConfig } = useEnv();
   const { settings, setSettings, saveSettings } = useSettingsStore();
-  const { getConfig, setConfig } = useBookDataStore();
-  const { setIsSyncing } = useReaderStore();
-  const config = bookKey ? getConfig(bookKey) : null;
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
+  const { begin, end } = useReadestSyncStore.getState();
 
   const [syncingBooks, setSyncingBooks] = useState(false);
   const [syncingConfigs, setSyncingConfigs] = useState(false);
@@ -123,6 +141,12 @@ export function useSync(bookKey?: string) {
   const [lastSyncedAtConfigs, setLastSyncedAtConfigs] = useState<number>(0);
   const [lastSyncedAtNotes, setLastSyncedAtNotes] = useState<number>(0);
   const [lastSyncedAtInited, setLastSyncedAtInited] = useState(false);
+  // The book's config only matters until the first sync is set up below: every
+  // page turn and progress save replaces it, which would re-render the viewer
+  // and annotator this hook runs in.
+  const config = useBookDataStore((s) =>
+    bookKey && !lastSyncedAtInited ? s.getConfig(bookKey) : null,
+  );
 
   const [syncing, setSyncing] = useState(false);
   // null means unsynced, empty array means synced no changes
@@ -138,12 +162,6 @@ export function useSync(bookKey?: string) {
   const { syncClient } = useSyncContext();
 
   useEffect(() => {
-    if (!bookKey) return;
-    setIsSyncing(bookKey, syncing);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey, syncing]);
-
-  useEffect(() => {
     if (!settings.version) return;
     if (bookKey && !config?.location) return;
     if (lastSyncedAtInited) return;
@@ -152,8 +170,15 @@ export function useSync(bookKey?: string) {
     const lastSyncedConfigsAt = config?.lastSyncedAtConfig ?? settings.lastSyncedAtConfigs ?? 0;
     const lastSyncedNotesAt = config?.lastSyncedAtNotes ?? settings.lastSyncedAtNotes ?? 0;
     const now = Date.now();
+    // The app closed before the last pull's books were all saved: the cursor is
+    // past the missing ones, so pull everything. A pull of this session (the
+    // library was reopened) has nothing to redo.
+    const booksMissing =
+      settings.booksPullUnfinished && !useLibraryStore.getState().unsavedPulls.size;
     setLastSyncedAtBooks(
-      now - lastSyncedBooksAt > 3 * ONE_DAY_IN_MS ? 0 : lastSyncedBooksAt - ONE_DAY_IN_MS,
+      booksMissing || now - lastSyncedBooksAt > 3 * ONE_DAY_IN_MS
+        ? 0
+        : lastSyncedBooksAt - ONE_DAY_IN_MS,
     );
     setLastSyncedAtConfigs(
       now - lastSyncedConfigsAt > 3 * ONE_DAY_IN_MS ? 0 : lastSyncedConfigsAt - ONE_DAY_IN_MS,
@@ -164,6 +189,20 @@ export function useSync(bookKey?: string) {
     setLastSyncedAtInited(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookKey, settings, config]);
+
+  /** Newest change this device already had before a sync, from the live store. */
+  const lastSeenAt = (type: SyncType, bookId?: string) => {
+    const latest = useSettingsStore.getState().settings;
+    // The live config: a push moments ago moved lastPushedAt, and a pull brings
+    // this device's own push back, since the server doesn't tell devices apart.
+    const book = bookId && bookKey ? getConfig(bookKey) : null;
+    if (type === 'configs') {
+      if (!bookId) return latest.lastSyncedAtConfigs ?? 0;
+      return Math.max(book?.lastSyncedAtConfig ?? 0, book?.lastPushedAtConfig ?? 0);
+    }
+    if (!bookId) return latest.lastSyncedAtNotes ?? 0;
+    return Math.max(book?.lastSyncedAtNotes ?? 0, book?.lastPushedAtNotes ?? 0);
+  };
 
   // bookId is for configs and notes only, if bookId is provided, only pull changes for that book
   // and update the lastSyncedAt for that book in the book config
@@ -177,6 +216,8 @@ export function useSync(bookKey?: string) {
   ) => {
     setSyncing(true);
     setSyncError(null);
+    if (bookKey) begin(bookKey);
+    let error: string | null = null;
 
     try {
       let records: BookDataRecord[] | null | undefined;
@@ -193,6 +234,7 @@ export function useSync(bookKey?: string) {
             setLastSyncedAt(cursor);
             const settings = useSettingsStore.getState().settings;
             settings.lastSyncedAtBooks = cursor;
+            settings.booksPullUnfinished = true;
             setSettings(settings);
           },
         );
@@ -201,6 +243,10 @@ export function useSync(bookKey?: string) {
         records = (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
       }
       setSyncResult({ ...syncResult, [type]: records });
+      // A pull looks back further than the cursor, so it brings records again.
+      const seenUpTo = lastSeenAt(type, bookId);
+      const newRecords = records?.filter((rec) => computeMaxTimestamp([rec]) > seenUpTo);
+      recordCloudFlow('pull', type, countSyncedRecords(type, newRecords));
       if (since > 1000 && !records?.length) return 0;
       // For since <= 1000, we set lastSyncedAt to now if no records returned
       const maxTime = records?.length ? computeMaxTimestamp(records) : Date.now();
@@ -212,6 +258,8 @@ export function useSync(bookKey?: string) {
       switch (type) {
         case 'books':
           settings.lastSyncedAtBooks = maxTime;
+          // Saved with the cursor; useBooksSync clears it once they are added.
+          if (records?.length) settings.booksPullUnfinished = true;
           setSettings(settings);
           break;
         case 'configs':
@@ -234,6 +282,8 @@ export function useSync(bookKey?: string) {
       return countSyncedRecords(type, records);
     } catch (err: unknown) {
       console.error(err);
+      error = (err instanceof Error && err.message) || `Error pulling ${type}`;
+      recordCloudFlow('pull', type, 0, error);
       if (err instanceof Error) {
         // Read live store settings, not the stale hook closure (see below).
         const latest = useSettingsStore.getState().settings;
@@ -242,13 +292,12 @@ export function useSync(bookKey?: string) {
           setSettings(latest);
           navigateToLogin(router);
         }
-        setSyncError(err.message || `Error pulling ${type}`);
-      } else {
-        setSyncError(`Error pulling ${type}`);
       }
+      setSyncError(error);
       return 0;
     } finally {
       setSyncing(false);
+      if (bookKey) end(bookKey, error);
       // Persist the LIVE store settings, never the hook-closure `settings`
       // captured at this pull's render. On a slow connection a settings
       // change that lands mid-pull (notably a WebDAV connect, which is the
@@ -262,21 +311,29 @@ export function useSync(bookKey?: string) {
   const pushChanges = async (payload: SyncData): Promise<boolean> => {
     setSyncing(true);
     setSyncError(null);
+    if (bookKey) begin(bookKey);
+    let error: string | null = null;
+    const pushedTypes = (['books', 'configs', 'notes'] as const).filter((type) => payload[type]);
 
     try {
       const result = await syncClient.pushChanges(payload);
       setSyncResult(result);
+      for (const type of pushedTypes) {
+        const seenUpTo = lastSeenAt(type, bookKey);
+        const rows = (payload[type] ?? []) as { updatedAt?: number }[];
+        const changed = rows.filter((row) => (row.updatedAt ?? seenUpTo + 1) > seenUpTo);
+        recordCloudFlow('push', type, changed.length);
+      }
       return true;
     } catch (err: unknown) {
       console.error(err);
-      if (err instanceof Error) {
-        setSyncError(err.message || 'Error pushing changes');
-      } else {
-        setSyncError('Error pushing changes');
-      }
+      error = (err instanceof Error && err.message) || 'Error pushing changes';
+      for (const type of pushedTypes) recordCloudFlow('push', type, 0, error);
+      setSyncError(error);
       return false;
     } finally {
       setSyncing(false);
+      if (bookKey) end(bookKey, error);
     }
   };
 
@@ -285,7 +342,9 @@ export function useSync(bookKey?: string) {
       if (!lastSyncedAtInited) return;
       if (!isSyncCategoryEnabled('book')) return;
       if ((op === 'push' || op === 'both') && books?.length) {
-        await pushChanges({ books });
+        // A pull would move the cursor past the edits that were not sent, and
+        // getNewBooks would never pick them again.
+        if (!(await pushChanges({ books }))) return;
       }
       if (op === 'pull' || op === 'both') {
         return await pullChanges(
@@ -330,8 +389,9 @@ export function useSync(bookKey?: string) {
     async (bookNotes?: BookNote[], bookId?: string, metaHash?: string, op: SyncOp = 'both') => {
       if (!lastSyncedAtInited) return;
       if (!isSyncCategoryEnabled('note')) return;
+      let pushed: boolean | undefined;
       if ((op === 'push' || op === 'both') && bookNotes?.length) {
-        const pushed = await pushChanges({ notes: bookNotes });
+        pushed = await pushChanges({ notes: bookNotes });
         if (pushed && bookId && bookKey) {
           setConfig(bookKey, { lastPushedAtNotes: Date.now() });
         }
@@ -346,6 +406,7 @@ export function useSync(bookKey?: string) {
           metaHash,
         );
       }
+      return pushed;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [lastSyncedAtInited, lastSyncedAtNotes],

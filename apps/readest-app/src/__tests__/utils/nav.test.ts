@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, test, expect, beforeEach, vi } from 'vitest';
 
 // ── Module mocks ─────────────────────────────────────────────────────
@@ -111,6 +112,15 @@ describe('navigateToReader', () => {
     expect(url).toContain('ids=book1%2Bbook2');
   });
 
+  test('replaces the current entry when asked', () => {
+    const router = mockRouter();
+    navigateToReader(router, ['book1'], '', { scroll: false, replace: true });
+
+    expect(router.push).not.toHaveBeenCalled();
+    expect(router.replace).toHaveBeenCalledTimes(1);
+    expect(router.replace.mock.calls[0]![0]).toContain('ids=book1');
+  });
+
   test('navigates to /reader/id for web platform (non-PWA)', () => {
     vi.mocked(isWebAppPlatform).mockReturnValue(true);
     vi.mocked(isPWA).mockReturnValue(false);
@@ -214,6 +224,21 @@ describe('navigateToProfile', () => {
     );
     expect(document.documentElement.getAttribute('data-nav-direction')).toBe('forward');
   });
+
+  test('navigates to /user with section when specified', () => {
+    Object.defineProperty(window, 'location', {
+      value: { pathname: '/library', search: '' },
+      writable: true,
+    });
+
+    const router = mockRouter();
+    navigateToProfile(router, 'sync');
+
+    expect(router.push).toHaveBeenCalledWith(
+      `/user?section=sync&redirect=${encodeURIComponent('/library')}`,
+    );
+    expect(document.documentElement.getAttribute('data-nav-direction')).toBe('forward');
+  });
 });
 
 describe('navigateBackFromProfile', () => {
@@ -223,6 +248,33 @@ describe('navigateBackFromProfile', () => {
 
     expect(router.replace).toHaveBeenCalledWith('/reader?ids=book1');
     expect(document.documentElement.getAttribute('data-nav-direction')).toBe('back');
+  });
+
+  test('goes back to a book still open beneath instead of stacking a second reader', () => {
+    const router = mockRouter();
+    navigateBackFromProfile(router, '/reader?ids=book1', true);
+
+    expect(router.back).toHaveBeenCalledTimes(1);
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(document.documentElement.getAttribute('data-nav-direction')).toBe('back');
+  });
+
+  test('slides back to the book where view transitions are supported', async () => {
+    const router = mockRouter();
+    document.body.appendChild(document.createElement('foliate-view'));
+    const startViewTransition = vi.fn((update: () => Promise<void>) => {
+      const updateCallbackDone = update();
+      return { ready: updateCallbackDone, finished: updateCallbackDone, updateCallbackDone };
+    });
+    Object.assign(document, { startViewTransition });
+    try {
+      navigateBackFromProfile(router, '/reader?ids=book1', true);
+      await vi.waitFor(() => expect(router.back).toHaveBeenCalledTimes(1));
+      expect(startViewTransition).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (document as { startViewTransition?: unknown }).startViewTransition;
+      document.body.replaceChildren();
+    }
   });
 
   test('falls back to /library without a redirect', () => {
@@ -293,6 +345,31 @@ describe('navigateToLibrary', () => {
 
     // Should still use the provided queryParams since sessionStorage has nothing
     expect(router.replace).toHaveBeenCalledWith('/library?sort=date', undefined);
+  });
+
+  test('stays on / when already on the root library route', () => {
+    Object.defineProperty(window, 'location', {
+      value: { pathname: '/', search: '' },
+      writable: true,
+    });
+
+    const router = mockRouter();
+    navigateToLibrary(router, 'sort=title');
+    expect(router.replace).toHaveBeenCalledWith('/?sort=title', undefined);
+
+    navigateToLibrary(router);
+    expect(router.replace).toHaveBeenCalledWith('/', undefined);
+  });
+
+  test('still navigates to /library when called from another route like /reader', () => {
+    Object.defineProperty(window, 'location', {
+      value: { pathname: '/reader', search: '?ids=book1' },
+      writable: true,
+    });
+
+    const router = mockRouter();
+    navigateToLibrary(router, 'sort=title');
+    expect(router.replace).toHaveBeenCalledWith('/library?sort=title', undefined);
   });
 });
 
@@ -435,6 +512,26 @@ describe('showReaderWindow', async () => {
     vi.mocked(osVersion).mockReturnValue('10.0');
     await showReaderWindow(appService as never, ['book1']);
     expect(vi.mocked(WebviewWindow).mock.calls.at(-1)![1]!.shadow).toBe(true);
+  });
+});
+
+// WebView2 drops touchpad pinches unless its zoom is on. Elsewhere the option
+// adds Ctrl+Plus and Ctrl+Minus zoom to the app (#9107).
+describe('touchpad pinches', () => {
+  test.each([
+    ['windows', true],
+    ['macos', false],
+    ['linux', false],
+  ])('reach the windows opened on %s: %s', async (osPlatform, enabled) => {
+    const appService = makeAppService(osPlatform === 'macos');
+    appService['osPlatform'] = osPlatform;
+    WebviewWindowCtor.getByLabel.mockResolvedValue(null);
+
+    await showReaderWindow(appService as never, ['book1']);
+    await ensureMainLibraryWindow(appService as never);
+
+    const options = vi.mocked(WebviewWindow).mock.calls.map(([, options]) => options!);
+    expect(options.map((o) => o.zoomHotkeysEnabled)).toEqual([enabled, enabled]);
   });
 });
 

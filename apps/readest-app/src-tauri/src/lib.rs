@@ -19,13 +19,26 @@ use tauri::TitleBarStyle;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_fs::FsExt;
+// These plugins only register on mobile, but capabilities/default.json names
+// their permissions and tauri-build resolves those on every target, so the
+// crates must stay dependencies everywhere. Mark them used so cargo's
+// unused_dependencies lint (Rust 1.100) doesn't flag them on desktop.
+#[cfg(desktop)]
+use tauri_plugin_biometric as _;
+#[cfg(desktop)]
+use tauri_plugin_haptics as _;
+#[cfg(not(target_os = "ios"))]
+use tauri_plugin_sign_in_with_apple as _;
 
 #[cfg(desktop)]
 use tauri::{Listener, Url};
+mod atomic_write;
 mod backup_zip;
 #[cfg(target_os = "macos")]
 mod browser_cookies_macos;
 mod browser_fetch;
+#[cfg(all(target_os = "linux", any(feature = "cef", test)))]
+mod cef_local_network;
 mod clip_url;
 mod comic_parser;
 mod cover_thumbnail;
@@ -37,6 +50,7 @@ mod eink_identity;
 mod epub_parser;
 #[cfg(desktop)]
 mod file_reveal;
+mod font_preview;
 #[cfg(all(target_os = "linux", any(feature = "cef", test)))]
 mod linux_display;
 #[cfg(all(target_os = "linux", any(feature = "cef", test)))]
@@ -54,6 +68,7 @@ mod sentry_config;
 #[cfg(desktop)]
 mod spawn_fresh_browser;
 mod transfer_file;
+mod tts_pack;
 mod web_browser;
 #[cfg(desktop)]
 mod window_state;
@@ -67,7 +82,7 @@ use tauri_plugin_native_bridge::{NativeBridgeExt, OpenExternalUrlRequest};
 use tauri_plugin_oauth::start;
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_opener::OpenerExt;
-use transfer_file::{download_file, upload_file};
+use transfer_file::{cancel_download, download_file, upload_file};
 
 #[cfg(any(desktop, target_os = "ios"))]
 fn allow_file_in_scopes<R: tauri::Runtime>(app: &AppHandle<R>, files: Vec<PathBuf>) {
@@ -116,7 +131,7 @@ fn allow_dir_in_scopes<R: tauri::Runtime>(app: &AppHandle<R>, dir: &PathBuf) {
 ///
 /// Security:
 ///
-///   - On desktop, this command refuses to extend `asset_protocol_scope`
+///   - On desktop and Android, this command refuses to extend `asset_protocol_scope`
 ///     for any path that is not already allowed in `fs_scope`. The
 ///     `fs_scope` there is populated only by the Tauri `dialog` plugin
 ///     (when the user picks through the OS picker) or by
@@ -195,9 +210,18 @@ fn allow_paths_in_scopes<R: tauri::Runtime>(
     }
     #[cfg(target_os = "android")]
     {
-        // Android picker already routes through register_select_directory_callback
-        // for directories; files go through SAF / content-URIs and don't use
-        // asset_protocol_scope. Nothing to do here.
+        // Files go through SAF / content-URIs. The folder picker allows a folder
+        // in both scopes (register_select_directory_callback), but only fs_scope
+        // is kept for the next start, and `rangefile` checks the other one.
+        if _is_directory {
+            for path in _paths {
+                if !_app.fs_scope().is_allowed(&path) {
+                    log::warn!("allow_paths_in_scopes refused (path not in fs_scope): {path:?}");
+                } else if let Err(e) = _app.asset_protocol_scope().allow_directory(&path, true) {
+                    log::error!("Failed to allow directory in asset_protocol_scope: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -526,6 +550,13 @@ type AppRuntime = tauri::Wry;
 #[cfg(desktop)]
 const SINGLE_INSTANCE_DBUS_ID: &str = "com.bilingify.readest";
 
+/// reqwest falls back to ring, which offers no post-quantum key exchange, so a
+/// server that accepts only X25519MLKEM768 refuses the handshake.
+fn install_tls_provider() {
+    // Err means a provider is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg_attr(
     all(feature = "cef", target_os = "linux"),
@@ -543,6 +574,10 @@ pub fn run() {
 
     #[cfg(all(feature = "cef", target_os = "linux"))]
     linux_single_instance::forward_to_running_instance(SINGLE_INSTANCE_DBUS_ID);
+
+    // Before Sentry and the Tauri plugins: the first provider installed wins,
+    // and the websocket plugin installs ring if there is none.
+    install_tls_provider();
 
     // Initialize Sentry as early as possible so panics during startup are
     // captured. `None` DSN (unset SENTRY_DSN) => disabled, so local and fork
@@ -644,7 +679,9 @@ pub fn run() {
             }),
             _ => cef,
         };
-        builder.runtime(cef)
+        builder
+            .runtime(cef)
+            .on_page_load(cef_local_network::allow_for_app_page)
     };
 
     let builder = builder
@@ -661,6 +698,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_server,
             download_file,
+            cancel_download,
             upload_file,
             get_environment_variable,
             get_executable_dir,
@@ -672,8 +710,22 @@ pub fn run() {
             is_updater_disabled,
             allow_paths_in_scopes,
             cover_thumbnail::optimize_cover_thumbnails,
+            #[cfg(target_os = "windows")]
+            windows::get_explorer_thumbnails_enabled,
+            #[cfg(target_os = "windows")]
+            windows::set_explorer_thumbnails_enabled,
+            #[cfg(target_os = "windows")]
+            windows::tray::get_tray_settings,
+            #[cfg(target_os = "windows")]
+            windows::tray::set_tray_settings,
+            #[cfg(target_os = "windows")]
+            windows::tray::set_tray_labels,
+            #[cfg(target_os = "windows")]
+            windows::tray::closes_to_tray,
             dir_scanner::read_dir,
+            atomic_write::write_file_atomic,
             backup_zip::write_backup_zip,
+            tts_pack::tts_write_pack,
             backup_zip::extract_backup_zip,
             epub_parser::parse_epub_metadata,
             epub_parser::extract_epub_cover_full,
@@ -701,6 +753,7 @@ pub fn run() {
             web_browser::open_web_browser,
             browser_fetch::fetch_web_browser_resource,
             media_proxy::get_media_proxy_base,
+            media_proxy::get_media_file_url,
             web_browser::set_web_browser_status,
             web_browser::extract_web_browser_archive,
             localsend::commands::localsend_start,
@@ -737,12 +790,17 @@ pub fn run() {
         // Serves local file byte-ranges to `RemoteFile` via `?path=&start=&end=`
         // (range-in-URL, not a `Range` header) so Android's WebView doesn't
         // re-apply the offset. Scope-gated by `asset_protocol_scope`.
-        .register_asynchronous_uri_scheme_protocol(range_file::SCHEME, range_file::handle);
+        .register_asynchronous_uri_scheme_protocol(range_file::SCHEME, range_file::handle)
+        .register_asynchronous_uri_scheme_protocol(font_preview::SCHEME, font_preview::handle);
 
     #[cfg(desktop)]
     let builder = builder.plugin(
         tauri_plugin_single_instance::Builder::new()
             .callback(move |app, argv, cwd| {
+                // Closed to the tray or started in it (#8727): a relaunch
+                // brings it back.
+                #[cfg(windows)]
+                windows::tray::show_hidden_main(app);
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_focus();
                 }
@@ -769,16 +827,23 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(window_state::init());
 
+    // The in-app browser window gets a new `browser-N` label on every open;
+    // pool them under one state key so it reopens where it was last closed.
+    // Reader windows are saved per book (see `window_state::window_state_label`).
+    #[cfg(desktop)]
+    let window_state = tauri_plugin_window_state::Builder::default();
+    #[cfg(desktop)]
+    let window_state = window_state.map_label(window_state::window_state_label);
     // The main window restores its saved geometry manually on Windows (see
     // `restore_main_window_state`): restoring into the freshly created hidden
     // window bakes the stale creation-time client area into the saved size,
     // growing the window on every launch (#6373).
-    #[cfg(desktop)]
-    let window_state = tauri_plugin_window_state::Builder::default();
     #[cfg(all(desktop, windows))]
     let window_state = window_state.skip_initial_state("main");
     #[cfg(desktop)]
     let builder = builder.plugin(window_state.build());
+    #[cfg(desktop)]
+    let builder = builder.plugin(window_state::last_reader());
 
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos::traffic_light::init());
@@ -806,6 +871,21 @@ pub fn run() {
         None => builder,
     };
 
+    #[cfg(windows)]
+    let builder = builder.on_window_event(windows::tray::on_window_event);
+
+    #[cfg(windows)]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<_, ()>::new("zoom-guard")
+            .js_init_script_on_all_frames(include_str!("windows/zoom_guard.js"))
+            .build(),
+    );
+
+    #[cfg(all(target_os = "android", not(dev)))]
+    let context = tauri::tauri_build_context!();
+    #[cfg(not(all(target_os = "android", not(dev))))]
+    let context = tauri::generate_context!();
+
     builder
         .setup(|#[allow(unused_variables)] app| {
             // When running with the webdriver feature (E2E/integration tests),
@@ -823,6 +903,9 @@ pub fn run() {
                 app.manage(discord_client);
             }
             app.manage(localsend::LocalSendState::default());
+
+            #[cfg(windows)]
+            let start_in_tray = windows::tray::init(app.handle());
 
             #[cfg(desktop)]
             {
@@ -906,7 +989,16 @@ pub fn run() {
             let init_script = format!(
                 r#"
                     window.__READEST_APP_RUN_ID__ = "{app_run_id}";
-                    if ({is_eink}) window.__READEST_IS_EINK = true;
+                    if ({is_eink}) {{
+                        window.__READEST_IS_EINK = true;
+                        // The settings, which may turn this off, load after the first paint.
+                        // Android also runs this script in the books' frames.
+                        if (window === window.top) {{
+                            document.documentElement.setAttribute('data-eink', 'true');
+                            // Until notifyLaunchReady: MainActivity's loading dots show behind the page.
+                            document.documentElement.setAttribute('data-launching', '');
+                        }}
+                    }}
                     if ({cli_access}) window.__READEST_CLI_ACCESS = true;
                     if ({is_appimage}) window.__READEST_IS_APPIMAGE = true;
                     if ({updater_disabled}) window.__READEST_UPDATER_DISABLED = true;
@@ -941,11 +1033,6 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .background_throttling(BackgroundThrottlingPolicy::Disabled)
-                .background_color(if is_eink {
-                    tauri::window::Color(255, 255, 255, 255)
-                } else {
-                    tauri::window::Color(50, 49, 48, 255)
-                })
                 .initialization_script(&init_script)
                 .on_navigation(move |url| {
                     if url.scheme() == "alipays" || url.scheme() == "alipay" {
@@ -971,6 +1058,11 @@ pub fn run() {
                     }
                     true
                 });
+
+            // On Android, MainActivity picks this colour (LaunchTheme.kt).
+            #[cfg(not(target_os = "android"))]
+            let win_builder =
+                win_builder.background_color(tauri::window::Color(50, 49, 48, 255));
 
             #[cfg(desktop)]
             let win_builder = {
@@ -1006,7 +1098,9 @@ pub fn run() {
                 {
                     builder = builder
                         .transparent(false)
-                        .scroll_bar_style(ScrollBarStyle::FluentOverlay);
+                        .scroll_bar_style(ScrollBarStyle::FluentOverlay)
+                        // Touchpad pinches, see windows/zoom_guard.js.
+                        .zoom_hotkeys_enabled(true);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -1043,7 +1137,9 @@ pub fn run() {
                 {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     use std::sync::Arc;
-                    let theme_shown = Arc::new(AtomicBool::new(false));
+                    // Starting in the tray counts as shown, so neither the
+                    // event nor the timeout maps the window (#8727).
+                    let theme_shown = Arc::new(AtomicBool::new(start_in_tray));
                     if let Some(theme_window) = app.get_webview_window("main") {
                         {
                             let theme_shown = Arc::clone(&theme_shown);
@@ -1107,7 +1203,7 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application")
         .run(
             #[allow(unused_variables)]
@@ -1160,7 +1256,53 @@ pub fn run() {
 
 #[cfg(all(test, desktop))]
 mod tests {
-    use super::{compute_updater_disabled, default_window_size, DEFAULT_WINDOW_SIZE};
+    use super::{
+        compute_updater_disabled, default_window_size, install_tls_provider, DEFAULT_WINDOW_SIZE,
+    };
+
+    #[test]
+    fn https_requests_offer_post_quantum_key_exchange() {
+        use std::io::Read;
+
+        // A process has one provider and LocalSend's tests may install ring
+        // first, so check in a process of our own.
+        const CHILD: &str = "READEST_TEST_TLS_PROVIDER";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::https_requests_offer_post_quantum_key_exchange",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        install_tls_provider();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).unwrap();
+            let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+            stream.read_exact(&mut hello).unwrap();
+            hello
+        });
+        // The server hangs up after the ClientHello, so the request itself fails.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let _ = tauri::async_runtime::block_on(client.get(url).send());
+        // An X25519MLKEM768 key share: group 0x11ec, 1216 bytes long.
+        let key_share = [0x11, 0xec, 0x04, 0xc0];
+        assert!(server
+            .join()
+            .unwrap()
+            .windows(4)
+            .any(|bytes| bytes == key_share));
+    }
 
     #[test]
     fn monitor_with_room_keeps_the_shipped_default() {

@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, test, expect, beforeEach, vi } from 'vitest';
 import { useDeviceControlStore } from '@/store/deviceStore';
 
@@ -240,6 +241,15 @@ describe('deviceStore', () => {
       window.onNativeTouch?.(touchEvent);
 
       expect(eventDispatcher.dispatch).toHaveBeenCalledWith('native-touch', touchEvent);
+    });
+
+    test("returns the reader's answer to a pinch", async () => {
+      const { eventDispatcher } = await import('@/utils/event');
+      vi.mocked(eventDispatcher.dispatchSync).mockReturnValueOnce(true);
+      useDeviceControlStore.getState().listenToNativeTouchEvents();
+
+      expect(window.onNativePinch?.()).toBe(true);
+      expect(eventDispatcher.dispatchSync).toHaveBeenCalledWith('native-pinch');
     });
   });
 

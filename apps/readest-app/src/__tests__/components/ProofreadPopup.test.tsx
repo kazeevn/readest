@@ -4,6 +4,7 @@ import { EnvProvider } from '@/context/EnvContext';
 import ProofreadPopup from '@/app/reader/components/annotator/ProofreadPopup';
 import { useReaderStore } from '@/store/readerStore';
 import { eventDispatcher } from '@/utils/event';
+import type { Insets } from '@/types/misc';
 
 vi.mock('@/services/environment', async () => {
   const actual = await vi.importActual('@/services/environment');
@@ -83,61 +84,26 @@ describe('ProofreadPopup Component', () => {
     cleanup();
   });
 
-  describe('Rendering', () => {
-    it('should render default replacement scope options', () => {
-      renderWithProviders(<ProofreadPopup {...defaultProps} />);
+  it('shows the selected text and replacement controls', () => {
+    renderWithProviders(<ProofreadPopup {...defaultProps} />);
 
-      expect(screen.getByText('Current selection')).toBeTruthy();
-    });
-
-    it('should render the replacement text input field', () => {
-      renderWithProviders(<ProofreadPopup {...defaultProps} />);
-
-      const input = screen.getByPlaceholderText('Enter text...');
-      expect(input).toBeTruthy();
-    });
-
-    it('should render the case sensitive checkbox', () => {
-      const { container } = renderWithProviders(<ProofreadPopup {...defaultProps} />);
-
-      expect(screen.getByText('Case sensitive:')).toBeTruthy();
-      expect(container.querySelector('input[type="checkbox"]')).toBeTruthy();
-    });
-
-    it('should render the Apply button', () => {
-      renderWithProviders(<ProofreadPopup {...defaultProps} />);
-
-      expect(screen.getByText('Apply')).toBeTruthy();
-    });
-
-    it('should display selected text preview', () => {
-      renderWithProviders(<ProofreadPopup {...defaultProps} />);
-
-      expect(screen.getByText(/Selected text:/)).toBeTruthy();
-      expect(screen.getByText(/"test word"/)).toBeTruthy();
-    });
+    expect(screen.getByText(/Selected text:/)).toBeTruthy();
+    expect(screen.getByText(/"test word"/)).toBeTruthy();
+    expect(screen.getByText('Current selection')).toBeTruthy();
+    expect(screen.getByPlaceholderText('Enter text...')).toBeTruthy();
+    expect(screen.getByText('Case sensitive:')).toBeTruthy();
+    expect(screen.getByText('Apply')).toBeTruthy();
   });
 
-  describe('Case Sensitive Checkbox', () => {
-    it('should be checked by default (case-sensitive)', () => {
-      const { container } = renderWithProviders(<ProofreadPopup {...defaultProps} />);
+  it('starts case sensitive and toggles on each click', () => {
+    const { container } = renderWithProviders(<ProofreadPopup {...defaultProps} />);
 
-      const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
-      expect(checkbox.checked).toBe(true);
-    });
-
-    it('should toggle when clicked', async () => {
-      const { container } = renderWithProviders(<ProofreadPopup {...defaultProps} />);
-
-      const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
-      expect(checkbox.checked).toBe(true);
-
-      fireEvent.click(checkbox);
-      expect(checkbox.checked).toBe(false);
-
-      fireEvent.click(checkbox);
-      expect(checkbox.checked).toBe(true);
-    });
+    const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
   });
 
   describe('Replacement Text Input', () => {
@@ -306,6 +272,30 @@ describe('ProofreadPopup Component', () => {
 
       const popup = container.querySelector('.popup-container') as HTMLElement;
       expect(popup.className).toContain('overflow-hidden');
+    });
+
+    // #8844: opened downward, the popup grows to the room below the triangle.
+    // The bottom inset it is given (the band above the Read Aloud player)
+    // comes off that room.
+    it('stops a downward popup above the bottom inset it is given', () => {
+      const props = {
+        ...defaultProps,
+        position: { point: { x: 100, y: 106 }, dir: 'down' as const },
+        trianglePosition: { point: { x: 100, y: 100 }, dir: 'down' as const },
+      };
+      const maxHeight = (safeAreaInsets?: Insets) => {
+        const { container } = renderWithProviders(
+          <ProofreadPopup {...props} safeAreaInsets={safeAreaInsets} />,
+        );
+        const popup = container.querySelector('.popup-container') as HTMLElement;
+        const value = parseFloat(popup.style.maxHeight);
+        cleanup();
+        return value;
+      };
+
+      const full = maxHeight();
+      expect(full).toBeGreaterThan(80);
+      expect(maxHeight({ top: 0, right: 0, bottom: 80, left: 0 })).toBe(full - 80);
     });
   });
 

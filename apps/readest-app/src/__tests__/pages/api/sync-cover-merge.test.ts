@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { resolveCoverMerge } from '@/pages/api/sync';
 
@@ -36,6 +37,11 @@ describe('resolveCoverMerge (issue #4544)', () => {
       { cover_hash: 'realserver', cover_updated_at: iso(1) },
     );
     expect(out).toEqual({ cover_hash: 'realserver', cover_updated_at: iso(1) });
+  });
+
+  it('keeps an unstamped cover when a subscription push omits the cover (#9096)', () => {
+    const server = { cover_hash: 'd6604a18e99d46f140416e1f3bf98d61', cover_updated_at: null };
+    expect(resolveCoverMerge({ cover_hash: null, cover_updated_at: null }, server)).toEqual(server);
   });
 
   it('both unset → null cover (no spurious change)', () => {

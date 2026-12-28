@@ -1,6 +1,8 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { CachingProvider, computeTTSCacheKey, TTSCacheStore } from '@/services/tts/providers/cache';
+import { EdgeSpeechProvider } from '@/services/tts/providers/edge';
 import {
   SpeechProvider,
   SpeechSynthesisPermanentError,
@@ -44,6 +46,23 @@ describe('CachingProvider', () => {
     inner = makeInner();
     store = new MemoryStore();
     provider = new CachingProvider(inner, store);
+  });
+
+  test('does not replay Edge audio made before the text was spelled out', async () => {
+    const edge = new EdgeSpeechProvider();
+    const synthesize = vi
+      .spyOn(edge, 'synthesize')
+      .mockResolvedValue({ audio: new ArrayBuffer(8), boundaries: BOUNDARIES });
+    const cached = new CachingProvider(edge, store);
+    const old = { audio: new ArrayBuffer(8), boundaries: BOUNDARIES };
+    const abbreviated = { ...req('dl. Pop'), lang: 'ro' };
+    const plain = { ...req('Bună ziua'), lang: 'ro' };
+    store.map.set(computeTTSCacheKey('edge-tts', abbreviated), old);
+    store.map.set(computeTTSCacheKey('edge-tts', plain), old);
+    await cached.synthesize(plain, signal());
+    expect(synthesize).not.toHaveBeenCalled();
+    await cached.synthesize(abbreviated, signal());
+    expect(synthesize).toHaveBeenCalledTimes(1);
   });
 
   test('clearing downloads forgets the audio kept in memory too', async () => {
@@ -110,12 +129,33 @@ describe('CachingProvider', () => {
     });
     await provider.synthesize(req('b'), signal());
     const cached = await provider.cachedSentences(7, [
-      { ordinal: 0, req: req('a') },
-      { ordinal: 1, req: req('b') },
+      { ordinal: 0, reqs: [req('a')] },
+      { ordinal: 1, reqs: [req('b')] },
     ]);
     expect(cached).toEqual(new Set([1]));
     expect(batched.recordMarkKeys).toHaveBeenCalledWith(7, [
-      { ordinal: 1, key: computeTTSCacheKey('fake', req('b')) },
+      { ordinal: 1, key: computeTTSCacheKey('fake', req('b')), leadKeys: [] },
+    ]);
+  });
+
+  test('a sentence split into parts is cached once every part is, with every part', async () => {
+    const batched = Object.assign(store, {
+      cachedKeys: vi.fn(async (keys: string[]) => new Set(keys.filter((k) => store.map.has(k)))),
+      recordMarkKeys: vi.fn(async () => {}),
+    });
+    await provider.synthesize(req('Yes'), signal());
+    await provider.synthesize(req(', she said.'), signal());
+    const cached = await provider.cachedSentences(7, [
+      { ordinal: 0, reqs: [req('Yes'), req(', she said.')] },
+      { ordinal: 1, reqs: [req('Yes'), req('not yet')] },
+    ]);
+    expect(cached).toEqual(new Set([0]));
+    expect(batched.recordMarkKeys).toHaveBeenCalledWith(7, [
+      {
+        ordinal: 0,
+        key: computeTTSCacheKey('fake', req(', she said.')),
+        leadKeys: [computeTTSCacheKey('fake', req('Yes'))],
+      },
     ]);
   });
 
@@ -215,6 +255,22 @@ describe('CachingProvider', () => {
     expect(inner.synthesize).toHaveBeenCalledTimes(4);
     await provider.synthesize(req('one'), signal());
     expect(inner.synthesize).toHaveBeenCalledTimes(4);
+  });
+
+  test('whitespace that is not spoken does not change the key', async () => {
+    // Live playback reads the rendered view, a chapter download a fresh copy
+    // of the section: the last sentence came out with and without a trailing
+    // space, so a downloaded chapter synthesized it again when played and
+    // packed the section twice.
+    expect(computeTTSCacheKey('fake', req('Every sentence here is short. '))).toBe(
+      computeTTSCacheKey('fake', req('Every sentence here is short.')),
+    );
+    expect(computeTTSCacheKey('fake', req(' Every  sentence\nhere is short.'))).toBe(
+      computeTTSCacheKey('fake', req('Every sentence here is short.')),
+    );
+    expect(computeTTSCacheKey('fake', req('Every sentence here is short.'))).not.toBe(
+      computeTTSCacheKey('fake', req('Everysentence here is short.')),
+    );
   });
 
   test('concurrent requests for the same key synthesize once', async () => {
@@ -348,6 +404,57 @@ describe('CachingProvider.prefetch', () => {
     // Handed off before any per-sentence read (only the fills read after).
     const forwarded = vi.mocked(inner.prefetch!).mock.invocationCallOrder[0]!;
     expect(store.get.mock.invocationCallOrder.every((order) => order > forwarded)).toBe(true);
+  });
+
+  test('forwards upcoming paragraphs in reading order, however long their lookups take', async () => {
+    const { inner } = windowed();
+    const provider = new CachingProvider(inner, new MemoryStore());
+    const background = { background: true };
+    // The next paragraph has more sentences to look up than the ones after it.
+    provider.prefetch!([req('a1'), req('a2'), req('a3')], 'listen', signal(), background);
+    provider.prefetch!([req('b')], 'listen', signal(), background);
+    provider.prefetch!([req('c')], 'listen', signal(), background);
+    await flush();
+    const forwarded = vi.mocked(inner.prefetch!).mock.calls.flatMap(([reqs]) => reqs);
+    expect(forwarded.map(({ text }) => text)).toEqual(['a1', 'a2', 'a3', 'b', 'c']);
+  });
+
+  test('a sentence due now does not wait for the lookups of upcoming paragraphs', async () => {
+    const { inner } = windowed();
+    const store = new MemoryStore();
+    const provider = new CachingProvider(inner, store);
+    store.get.mockImplementationOnce(() => new Promise(() => {}));
+    provider.prefetch!([req('later')], 'listen', signal(), { background: true });
+    provider.prefetch!([req('now')], 'listen', signal());
+    await flush();
+    const forwarded = vi.mocked(inner.prefetch!).mock.calls.flatMap(([reqs]) => reqs);
+    expect(forwarded.map(({ text }) => text)).toEqual(['now']);
+  });
+
+  test('tells the provider of the whole paragraph before its first sentence is asked for', async () => {
+    // Asked for first, that sentence would go out in a request of its own.
+    const { inner } = windowed();
+    const store = Object.assign(new MemoryStore(), { cachedKeys: async () => new Set<string>() });
+    const provider = new CachingProvider(inner, store);
+    const s = signal();
+    provider.prefetch!([req('a'), req('b'), req('c')], 'listen', s, { onDelivered: vi.fn() });
+    void provider.synthesize(req('a'), s);
+    await flush();
+    const [told] = vi.mocked(inner.prefetch!).mock.invocationCallOrder;
+    const [asked] = vi.mocked(inner.synthesize).mock.invocationCallOrder;
+    expect(told).toBeLessThan(asked!);
+  });
+
+  test('fetches a stored sentence that turns out to be unreadable', async () => {
+    const { inner } = windowed();
+    const store = Object.assign(new MemoryStore(), {
+      cachedKeys: async (keys: string[]) => new Set(keys.slice(1)),
+    });
+    const provider = new CachingProvider(inner, store);
+    provider.prefetch!([req('new'), req('damaged')], 'listen', signal(), { onDelivered: vi.fn() });
+    await flush();
+    const forwarded = vi.mocked(inner.prefetch!).mock.calls.flatMap(([reqs]) => reqs);
+    expect(forwarded.map(({ text }) => text)).toEqual(['new', 'damaged']);
   });
 
   test('persists a delivered sentence without a later synthesize call', async () => {

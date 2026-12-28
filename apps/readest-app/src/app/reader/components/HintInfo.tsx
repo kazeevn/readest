@@ -4,7 +4,13 @@ import { Insets } from '@/types/misc';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { eventDispatcher } from '@/utils/event';
-import { getHeaderBandGeometry, getMarginalInlinePadding } from '@/utils/insets';
+import { getDirFromUILanguage } from '@/utils/rtl';
+import { type CornerRadii, getCornerClearance, NO_CORNERS } from '@/app/reader/utils/footerBand';
+import {
+  getHeaderBandGeometry,
+  getMarginalInlinePadding,
+  getVerticalChromeBand,
+} from '@/utils/insets';
 
 interface SectionInfoProps {
   bookKey: string;
@@ -17,6 +23,8 @@ interface SectionInfoProps {
   gridInsets: Insets;
   // The spread's Column Gap (px) in effect, 0 when none (getSpreadColumnGap).
   columnGap?: number;
+  // Rounded screen corners the hint runs into when it is lifted.
+  cornerRadii?: CornerRadii;
 }
 
 const HintInfo: React.FC<SectionInfoProps> = ({
@@ -29,6 +37,7 @@ const HintInfo: React.FC<SectionInfoProps> = ({
   contentInsets,
   gridInsets,
   columnGap = 0,
+  cornerRadii = NO_CORNERS,
 }) => {
   const { appService } = useEnv();
   const { systemUIVisible, statusBarHeight, isIPhoneDuo } = useThemeStore();
@@ -40,6 +49,13 @@ const HintInfo: React.FC<SectionInfoProps> = ({
   // follows the top margin exactly as SectionInfo does — a fixed 44px strip
   // dropped it below the title on any smaller margin.
   const band = getHeaderBandGeometry(topInset, contentInsets.top - gridInsets.top);
+  const sideBand = getVerticalChromeBand(gridInsets.right, contentInsets.right - gridInsets.right);
+
+  // Clear of the rounded corner on the hint's side, like the title.
+  const cornerClearance = getCornerClearance(
+    getDirFromUILanguage() === 'rtl' ? cornerRadii.left : cornerRadii.right,
+    band.top + (band.height - (isEink ? 14 : 12)) / 2,
+  );
 
   const [hintMessage, setHintMessage] = React.useState<string | null>(null);
   const hintTimeout = useRef(2000);
@@ -97,11 +113,11 @@ const HintInfo: React.FC<SectionInfoProps> = ({
         style={
           isVertical
             ? {
-                bottom: `${(contentInsets.bottom - gridInsets.bottom) * 1.5}px`,
+                bottom: `${gridInsets.bottom + (contentInsets.bottom - gridInsets.bottom) * 1.5}px`,
                 right: showDoubleBorder
                   ? `calc(${contentInsets.right}px)`
-                  : `calc(${Math.max(0, contentInsets.right - 32)}px)`,
-                width: showDoubleBorder ? '30px' : `${contentInsets.right}px`,
+                  : `calc(${sideBand.offset}px)`,
+                width: showDoubleBorder ? '30px' : `${sideBand.width}px`,
               }
             : {
                 top: `${band.top}px`,
@@ -114,8 +130,15 @@ const HintInfo: React.FC<SectionInfoProps> = ({
                       contentInsets.right + gridInsets.right,
                       columnGap,
                       gridInsets.right,
+                      cornerClearance,
                     )
-                  : getMarginalInlinePadding(horizontalGap, contentInsets.right, columnGap),
+                  : getMarginalInlinePadding(
+                      horizontalGap,
+                      contentInsets.right,
+                      columnGap,
+                      0,
+                      cornerClearance,
+                    ),
               }
         }
       >
