@@ -667,9 +667,9 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
     // No Rust commands: invoked as plugin:native-tts|kokoro_* and cosyvoice_*,
     // which reach these camelCased methods.
     private val kokoro = SynthesisAppClient(
-        activity.applicationContext, "io.github.kazeevn.kokorotts.synthesis", "Kokoro TTS")
+        activity.applicationContext, "io.github.kazeevn.kokorotts", "Kokoro TTS")
     private val cosyVoice = SynthesisAppClient(
-        activity.applicationContext, "io.github.kazeevn.cosyvoice.synthesis", "CosyVoice")
+        activity.applicationContext, "io.github.kazeevn.cosyvoice", "CosyVoice")
 
     @Command
     fun kokoroVoices(invoke: Invoke) = appVoices(kokoro, invoke)

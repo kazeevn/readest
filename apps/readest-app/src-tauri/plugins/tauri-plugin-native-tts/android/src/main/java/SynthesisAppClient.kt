@@ -1,10 +1,16 @@
 package com.readest.native_tts
 
+import android.content.ComponentName
 import android.content.ContentProviderClient
 import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.net.Uri
 import android.os.Bundle
 import android.os.DeadObjectException
+import android.os.IBinder
+import android.speech.tts.TextToSpeech
+import android.util.Log
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -21,9 +27,11 @@ import java.nio.ByteOrder
 // engine's app.
 class SynthesisAppClient(
     private val context: Context,
-    private val authority: String,
+    private val packageName: String,
     private val appName: String,
 ) {
+    private val authority = "$packageName.synthesis"
+
     class Speech(val wav: ByteArray, val words: JSONArray)
 
     class SynthesisException(message: String) : IOException(message)
@@ -43,10 +51,45 @@ class SynthesisAppClient(
             ?: context.contentResolver.acquireUnstableContentProviderClient(authority)?.also { client = it }
             ?: throw SynthesisException("$appName is not installed")
 
+    // The app's system TTS service, bound but never called. With the screen off
+    // Android keeps a process that is only used through its provider on the
+    // slowest cores; one with a bound service gets readest's own, which has a
+    // foreground service while it plays. Its models load on binding, so not
+    // before something is to be synthesized.
+    private val service = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {}
+        override fun onServiceDisconnected(name: ComponentName) {}
+        // The app was updated: bind anew for the next sentence.
+        override fun onBindingDied(name: ComponentName) = unbind()
+    }
+    private var bound = false
+
     @Synchronized
-    fun release() {
+    private fun bind() {
+        if (bound) return
+        val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE).setPackage(packageName)
+        bound = true
+        if (!context.bindService(intent, service, Context.BIND_AUTO_CREATE)) {
+            Log.w("SynthesisAppClient", "$appName has no TTS service to bind")
+            unbind()
+        }
+    }
+
+    @Synchronized
+    private fun unbind() {
+        if (bound) context.unbindService(service)
+        bound = false
+    }
+
+    @Synchronized
+    private fun disconnect() {
         client?.close()
         client = null
+    }
+
+    fun release() {
+        disconnect()
+        unbind()
     }
 
     private fun <T> withClient(block: (ContentProviderClient) -> T): T =
@@ -54,7 +97,7 @@ class SynthesisAppClient(
             block(client())
         } catch (e: DeadObjectException) {
             // The engine's process died: reconnect once, which restarts it.
-            release()
+            disconnect()
             block(client())
         }
 
@@ -84,6 +127,7 @@ class SynthesisAppClient(
             putString("voice", voice)
             putString("language", language)
         }
+        bind()
         val afd = withClient { it.openTypedAssetFileDescriptor(synthesizeUri, "*/*", opts) }
             ?: throw SynthesisException("$appName returned no stream")
         val pcm = ByteArrayOutputStream()

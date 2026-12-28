@@ -90,4 +90,26 @@ describe('CosyVoiceSpeechProvider', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(synthesized.map((args) => args['text'])).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
   });
+
+  it('has the app work on two sentences at once, in reading order', async () => {
+    const finish: (() => void)[] = [];
+    invokeMock.mockImplementation((_cmd: string, args: Record<string, string>) => {
+      synthesized.push(args);
+      return new Promise((resolve) => {
+        finish.push(() => resolve({ audio: wav(samples), words: [] }));
+      });
+    });
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const texts = () => synthesized.map((args) => args['text']);
+    provider.prefetch(
+      ['a', 'b', 'c', 'd'].map((text) => req(text)),
+      'listen',
+      new AbortController().signal,
+    );
+    await flush();
+    expect(texts()).toEqual(['a', 'b']);
+    finish[0]!();
+    await flush();
+    expect(texts()).toEqual(['a', 'b', 'c']);
+  });
 });

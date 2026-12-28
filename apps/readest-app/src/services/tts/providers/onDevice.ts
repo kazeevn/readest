@@ -5,7 +5,7 @@
 // playing, so a slow on-device model leaves a pause between sentences; here
 // readest asks for sentences ahead and plays them through the buffered pipeline.
 //
-// The engine is a single on-device model that runs one sentence at a time, so
+// The engine is a single on-device model that takes `inFlight` sentences, so
 // the provider schedules it itself (a windowed provider, though every window
 // is one sentence): a sentence playback is waiting on always goes first; then,
 // while fewer than `readyAhead` synthesized sentences wait to be played, the
@@ -81,12 +81,15 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
   // Synthesized sentences that may wait to be played, beyond the one playback
   // is waiting on (the player holds a couple more of its own).
   protected readonly readyAhead: number = 3;
+  // Sentences the app is given at once: more than one only helps an engine
+  // whose stages can work on different sentences.
+  protected readonly inFlight: number = 1;
 
   #voices: Promise<TTSVoice[]> | null = null;
   #entries = new Map<string, Entry>();
   #seq = 0;
   #requestId = 0;
-  #running = false;
+  #running = 0;
 
   // The app's voices; none when it is not installed.
   protected abstract listVoices(): Promise<TTSVoice[]>;
@@ -229,20 +232,22 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
     const queued = entries.filter((e) => e.state === 'queued');
     const due = queued.filter((e) => e.due).sort((a, b) => a.seq - b.seq)[0];
     if (due) return due;
-    const ready = entries.filter((e) => e.state === 'done').length;
+    // Those being synthesized will be ready too.
+    const ready = entries.filter((e) => e.state !== 'queued').length;
     if (ready >= this.readyAhead) return undefined;
     return queued.sort((a, b) => Number(a.background) - Number(b.background) || a.seq - b.seq)[0];
   }
 
   #pump() {
-    if (this.#running) return;
-    const entry = this.#next();
-    if (!entry) return;
-    this.#running = true;
-    void this.#run(entry).finally(() => {
-      this.#running = false;
-      this.#pump();
-    });
+    while (this.#running < this.inFlight) {
+      const entry = this.#next();
+      if (!entry) return;
+      this.#running++;
+      void this.#run(entry).finally(() => {
+        this.#running--;
+        this.#pump();
+      });
+    }
   }
 
   async #run(entry: Entry) {
