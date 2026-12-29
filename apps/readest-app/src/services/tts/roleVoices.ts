@@ -16,20 +16,24 @@ const isSpeech = (text: string, { start, end }: Span) =>
   /(?:^|[\p{Pd}\p{Pe}\p{Pf}\p{Po}])\s*$/u.test(text.slice(0, start)) ||
   /\p{P}\s*$/u.test(text.slice(start + 1, end - 1));
 
-// — Speech, — said Ivan. — More speech. A dash opens the narration after
-// punctuation or before a small letter; any other is part of the speech. The
-// next dash closes it.
+// In Russian dialogue, punctuation marks both edges of a narrator's aside.
+// A bare dash can be part of either the speech or the narration. Spanish and
+// Polish, among others, also open an aside with a dash before a small letter.
 const findDashDialogue = (text: string, from: number): Span[] => {
   const spans: Span[] = [];
+  const cyrillic = /\p{Script=Cyrillic}/u.test(text);
   let start = from;
   let speaking = true;
   for (const { 0: dash, index } of text.matchAll(/[—–―－]+/g)) {
     if (index < from) continue;
     const next = index + dash.length;
-    if (!speaking) start = next;
-    else if (/\p{P}\s*$/u.test(text.slice(start, index)) || /^\s*\p{Ll}/u.test(text.slice(next)))
-      spans.push({ start, end: index });
-    else continue;
+    const before = text.slice(start, index);
+    const boundary = cyrillic
+      ? /[,.!?…:]\s*$/u.test(before)
+      : !speaking || /\p{P}\s*$/u.test(before) || /^\s*\p{Ll}/u.test(text.slice(next));
+    if (!boundary) continue;
+    if (speaking) spans.push({ start, end: index });
+    else start = next;
     speaking = !speaking;
   }
   if (speaking) spans.push({ start, end: text.length });

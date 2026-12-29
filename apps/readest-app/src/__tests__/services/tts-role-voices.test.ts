@@ -243,6 +243,22 @@ describe('dialogue set with dashes', () => {
     expect(parts).toEqual([[speaker, speech], ['-', tag], ...(more ? [[speaker, more]] : [])]);
   });
 
+  test('Russian predicate dashes stay in speech on either side of a tag', () => {
+    const line = '– Это\u00a0– мой дом,\u00a0– сказал Иван.\u00a0– А то\u00a0– твой.';
+    expect(read(line, cast('Иван'))).toEqual([
+      ['Иван', 'Это\u00a0– мой дом,'],
+      ['-', '– сказал Иван.\u00a0–'],
+      ['Иван', 'А то\u00a0– твой.'],
+    ]);
+  });
+
+  test('a dash within Russian narration does not resume speech', () => {
+    expect(read('— Стой! — крикнул Иван — и замолчал.', cast('Иван'))).toEqual([
+      ['Иван', 'Стой!'],
+      ['-', '— крикнул Иван — и замолчал.'],
+    ]);
+  });
+
   test('a dash inside a line of speech is not a tag', () => {
     const ssml = `<speak ${NS}><mark name="0"/>— Я — Иван.</speak>`;
     expect(applyRoleVoices(ssml, cast('Иван'), 'xx')).toBe(ssml);
