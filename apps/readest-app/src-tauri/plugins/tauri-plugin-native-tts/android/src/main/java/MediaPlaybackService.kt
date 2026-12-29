@@ -40,9 +40,6 @@ import androidx.media.MediaSessionManager
 import androidx.media.session.MediaButtonReceiver
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
 import org.json.JSONObject
@@ -139,7 +136,11 @@ internal object MediaSessionActivationState {
 
 class MediaPlaybackService : MediaBrowserServiceCompat() {
     private var mediaSession: MediaSessionCompat? = null
-    private lateinit var player: ExoPlayer
+    // Follows every engine's play and pause.
+    private val player = SilentTrack { playing ->
+        if (!playing) saveLastPlayedAt(this)
+        updatePlaybackState()
+    }
     private val highlightAvailable: Boolean
         get() = sessionActive && !coldTtsActive && MediaSessionActivationState.canHighlightCurrentPassage()
 
@@ -641,7 +642,6 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         loadLibrary(this)
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        player = ExoPlayer.Builder(this).build()
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.registerReceiver(
@@ -672,17 +672,6 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
             setSessionToken(sessionToken)
         }
         currentBookHash?.let { resetArtworkForBook(it) }
-
-        player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                // The keep-alive player follows every engine's play and pause.
-                if (!isPlaying) saveLastPlayedAt(this@MediaPlaybackService)
-                updatePlaybackState()
-            }
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                updatePlaybackState()
-            }
-        })
     }
 
     private fun activateSession() {
@@ -706,12 +695,8 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
             // Silent keep-alive track: holds the audio route and drives the
             // session's playing/paused state while the actual TTS audio comes
-            // from the WebView or the TextToSpeech engine.
-            val mediaItem = MediaItem.fromUri("asset:///silence.mp3")
-            player.setMediaItem(mediaItem)
-            player.repeatMode = Player.REPEAT_MODE_ONE
-            player.prepare()
-            player.playWhenReady = true
+            // from elsewhere: PcmPlayer, the WebView or the TextToSpeech engine.
+            player.play()
 
             mediaSession?.isActive = true
             notifyChildrenChanged(MEDIA_ROOT_ID)
@@ -726,8 +711,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         clearColdTtsPlayback()
         sessionActive = false
 
-        player.playWhenReady = false
-        player.stop()
+        player.release()
         resumeOnFocusGain = false
         abandonFocus()
         if (noisyReceiverRegistered) {
@@ -1251,9 +1235,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         if (!sessionActive) return
         val state = if (player.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         // Report the WebView playback position (currentPositionMs), NOT the
-        // silent keep-alive player's position. silence.mp3 is a 10s loop, so
-        // player.currentPosition saturates at ~10s and would freeze the car /
-        // lock-screen scrubber there while the book plays on.
+        // silent track's, which is a short loop.
         mediaSession?.setPlaybackState(
             stateBuilder.setState(state, currentPositionMs, 1f).build()
         )
@@ -1434,9 +1416,6 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         } else if (!playing && player.isPlaying) {
             player.pause()
         }
-        // Do NOT seek the silent keep-alive player to currentPositionMs: it is a
-        // 10s loop, so seeking past its end clamps (and can trip STATE_ENDED).
-        // Its position is never read for the scrubber; only play/pause matters.
         val state = if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         mediaSession?.setPlaybackState(
             stateBuilder.setState(state, currentPositionMs, 1f).build()
@@ -1759,6 +1738,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
             unregisterReceiver(becomingNoisyReceiver)
         }
         abandonFocus()
+        sessionActive = false
         player.release()
         mediaSession?.release()
         artworkUriFile?.let {

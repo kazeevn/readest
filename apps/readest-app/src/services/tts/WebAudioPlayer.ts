@@ -167,6 +167,12 @@ export const ensureSharedAudioContext = async (): Promise<void> => {
   }
 };
 
+// A running context renders silence all the time, at a cost, when another player
+// speaks (NativePcmPlayer). WebAudioPlayer wakes it again before it plays.
+export const suspendSharedAudioContext = async (): Promise<void> => {
+  await sharedContext?.suspend().catch(() => {});
+};
+
 // Inaudible background keep-alive for a page that must stay schedulable.
 //
 // When the app is backgrounded (or the screen locks) the WebView page becomes

@@ -11,8 +11,9 @@
 // while fewer than `readyAhead` synthesized sentences wait to be played, the
 // hinted ones in reading order, the current paragraph's before background
 // preloads of later ones. A sentence nobody wants any more is dropped, and
-// cancelled in the engine when it is being synthesized. Audio is 24 kHz 16-bit
-// mono WAV, kept in memory only until played: nothing is cached.
+// cancelled in the engine when it is being synthesized. The audio stays in the
+// plugin, which plays it too (NativePcmPlayer); only its id comes here. Nothing
+// is cached.
 
 import { invoke } from '@tauri-apps/api/core';
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
@@ -27,7 +28,6 @@ import {
 } from './types';
 
 const SAMPLE_RATE = 24000;
-const WAV_HEADER_BYTES = 44;
 const TICKS_PER_SECOND = 10_000_000;
 
 // Word starts (sample, char start, char end) to Edge-shaped boundaries.
@@ -45,17 +45,14 @@ export const wordBoundaries = (
     };
   });
 
-const decodeBase64 = (data: string): ArrayBuffer => {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes.buffer;
-};
-
 const abortError = () => new DOMException('Aborted', 'AbortError');
 
 export interface OnDeviceSpeech {
-  audio: string;
+  // The audio's id in the plugin, and its extent: speech, within the total.
+  clip: number;
+  startSample: number;
+  speechSamples: number;
+  totalSamples: number;
   // [sample, char start, char end] of each word, if the engine says.
   words: number[][];
   // Another voice spoke, as the one asked for is not ready yet (ML Kit).
@@ -86,6 +83,7 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
   abstract readonly label: string;
   readonly sameLanguageVoicesOnly = true;
   readonly cacheable = false;
+  readonly nativeClips = true;
   // Synthesized sentences that may wait to be played, beyond the one playback
   // is waiting on (the player holds a couple more of its own).
   protected readonly readyAhead: number = 3;
@@ -153,8 +151,7 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
           // Played now: no longer held here.
           if (this.#entries.get(entry.key) === entry) this.#entries.delete(entry.key);
           this.#pump();
-          // Callers own the buffer (decodeAudioData detaches it).
-          resolve({ audio: result.audio.slice(0), boundaries: result.boundaries });
+          resolve(result);
         },
         (error) => {
           signal.removeEventListener('abort', onAbort);
@@ -271,10 +268,19 @@ export abstract class OnDeviceSpeechProvider implements SpeechProvider {
         ...this.engineVoice(req.voice),
       });
       this.onSpeech(req.voice, speech);
-      const audio = decodeBase64(speech.audio);
-      const samples = (audio.byteLength - WAV_HEADER_BYTES) / 2;
-      if (samples <= 0) throw new SpeechSynthesisPermanentError(`${this.label} produced no audio`);
-      const result = { audio, boundaries: wordBoundaries(req.text, speech.words, samples) };
+      const { clip: id, startSample, speechSamples, totalSamples } = speech;
+      if (totalSamples <= 0) {
+        throw new SpeechSynthesisPermanentError(`${this.label} produced no audio`);
+      }
+      const result: SpeechSynthesisResult = {
+        audio: new ArrayBuffer(0),
+        boundaries: wordBoundaries(req.text, speech.words, totalSamples),
+        clip: {
+          id,
+          trimStartSec: startSample / SAMPLE_RATE,
+          durationSec: speechSamples / SAMPLE_RATE,
+        },
+      };
       entry.resolve(result);
       // Unless dropped meanwhile, it waits here to be played.
       if (this.#entries.get(entry.key) !== entry) return;

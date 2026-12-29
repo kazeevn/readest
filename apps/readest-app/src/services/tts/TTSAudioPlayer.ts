@@ -2,14 +2,17 @@
 // synthesized audio through this interface and reads the media clock back
 // for word highlighting and the section timeline. The driver is chosen per
 // platform by OS constraints, not preference:
-// - WebAudioPlayer (web/desktop/Android): gapless sample-accurate scheduling
-//   of decoded PCM, rate applied by time-stretch at prepare time.
+// - WebAudioPlayer (web/desktop, and Android for the online voices): gapless
+//   sample-accurate scheduling of decoded PCM, rate applied by time-stretch at
+//   prepare time.
 // - NativeAudioPlayer (iOS Tauri): in-process AVPlayer playing the raw
 //   compressed chunks, because WKWebView renders WebAudio in the GPU process
 //   under an audio session the app cannot own (Now Playing, pause retention,
 //   AirPods, mute switch all key off session ownership).
+// - NativePcmPlayer (Android, on-device engines): one AudioTrack playing the
+//   PCM those engines leave in the plugin, which never enters the WebView.
 //
-// The two schedule methods are deliberately distinct rather than unified:
+// The schedule methods are deliberately distinct rather than unified:
 // the web path must decode to PCM to time-stretch, the native path must NOT
 // decode (AVPlayer streams the compressed file and time-stretches natively).
 // A driver implements exactly one of them.
@@ -20,6 +23,7 @@ import type {
   TTSAudioBuffer,
   WebAudioPlayerEvent,
 } from './WebAudioPlayer';
+import type { NativeClip } from './providers/types';
 
 export interface TTSAudioPlayer {
   // The web driver resolves with its AudioContext; callers only await.
@@ -40,6 +44,13 @@ export interface TTSAudioPlayer {
     data: ArrayBuffer,
     opts: { gapSec: number },
   ): Promise<number>;
+  // Clip path (Android): enqueue audio the plugin holds.
+  scheduleClip?(
+    generation: number,
+    index: number,
+    clip: NativeClip,
+    opts: { gapSec: number },
+  ): Promise<void>;
   // Backpressure: resolves when the player can accept another chunk, false
   // when the session died first.
   waitUntilReady(generation: number): Promise<boolean>;

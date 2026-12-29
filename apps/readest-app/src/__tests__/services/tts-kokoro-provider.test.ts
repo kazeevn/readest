@@ -7,8 +7,14 @@ import { KokoroSpeechProvider, kokoroVoice } from '@/services/tts/providers/koko
 import { wordBoundaries } from '@/services/tts/providers/onDevice';
 import { SpeechSynthesisPermanentError } from '@/services/tts/providers/types';
 
-// A WAV of `samples` silent samples, base64-encoded as the plugin sends it.
-const wav = (samples: number) => btoa(String.fromCharCode(...new Uint8Array(44 + samples * 2)));
+// The plugin's answer: a clip it holds, whose speech is all but the first 240 samples.
+const speech = (samples: number, words: number[][] = []) => ({
+  clip: 7,
+  startSample: 240,
+  speechSamples: Math.max(0, samples - 240),
+  totalSamples: samples,
+  words,
+});
 
 const req = (text: string, voice = 'kokoro:af_heart') => ({ lang: 'en', text, voice, pitch: 1 });
 
@@ -47,7 +53,7 @@ describe('KokoroSpeechProvider', () => {
           pending.push({
             text: args['text']!,
             id: args['id']!,
-            resolve: () => resolve({ audio: wav(2400), words: [[0, 0, 5]] }),
+            resolve: () => resolve(speech(2400, [[0, 0, 5]])),
             reject,
           });
         });
@@ -100,8 +106,8 @@ describe('KokoroSpeechProvider', () => {
       voice: 'af_heart',
     });
     await finish();
-    const { audio, boundaries } = await result;
-    expect(audio.byteLength).toBe(44 + 4800);
+    const { clip, boundaries } = await result;
+    expect(clip).toEqual({ id: 7, trimStartSec: 0.01, durationSec: 0.09 });
     expect(boundaries).toEqual([{ offset: 0, duration: 1_000_000, text: 'Hello' }]);
   });
 

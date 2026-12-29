@@ -38,7 +38,7 @@ import java.util.Locale
 class MlKitTtsClient(private val context: Context, private val scope: CoroutineScope) {
     // `standIn`: spoken by another of Google's voices, as the one asked for is
     // not ready yet.
-    class Speech(val wav: ByteArray, val words: JSONArray, val standIn: Boolean)
+    class Speech(val clip: PcmClip, val words: JSONArray, val standIn: Boolean)
 
     private class EngineException(val code: Int) : IOException("Speech Services error $code")
 
@@ -201,7 +201,7 @@ class MlKitTtsClient(private val context: Context, private val scope: CoroutineS
             for ((frame, start, end) in current.words) {
                 words.put(JSONArray().put(frame * SAMPLE_RATE.toLong() / current.sampleRate).put(start).put(end))
             }
-            return Speech(withContext(Dispatchers.IO) { file.readBytes() }, words, standIn)
+            return Speech(withContext(Dispatchers.IO) { PcmClip.fromWav(file.readBytes()) }, words, standIn)
         } catch (e: Exception) {
             // The service died or hangs: the next sentence connects anew.
             if (e is TimeoutCancellationException || (e is EngineException && e.code == TextToSpeech.ERROR)) {

@@ -29,6 +29,17 @@ export interface SpeechSynthesisResult {
   // decodeAudioData detaches its input).
   audio: ArrayBuffer;
   boundaries: TTSWordBoundary[];
+  // Instead of `audio`, which is then empty (SpeechProvider.nativeClips).
+  clip?: NativeClip;
+}
+
+// Audio that stays in the native-tts plugin, already cut to its speech.
+export interface NativeClip {
+  id: number;
+  // Of the audio as synthesized, which `boundaries` are timed in: where the
+  // speech begins, and how long it is.
+  trimStartSec: number;
+  durationSec: number;
 }
 
 // A failure that is permanent for the given sentence (retrying the same
@@ -106,6 +117,9 @@ export interface SpeechProvider {
   // has no voice, the client asks for '' and the provider skips the sentence.
   // Off by default (Edge falls back to a multilingual or last-used voice).
   readonly sameLanguageVoicesOnly?: boolean;
+  // The audio stays in the native-tts plugin (SpeechSynthesisResult.clip) and
+  // plays there (NativePcmPlayer).
+  readonly nativeClips?: boolean;
   // Whether synthesized audio may be persisted. Some services forbid
   // storing their output; CachingProvider bypasses the store when false.
   readonly cacheable?: boolean;

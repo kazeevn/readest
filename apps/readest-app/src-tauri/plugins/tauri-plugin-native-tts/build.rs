@@ -27,6 +27,7 @@ const COMMANDS: &[&str] = &[
     "mlkit_prepare",
     "mlkit_synthesize",
     "mlkit_cancel",
+    "pcm_control",
     "register_listener",
     "remove_listener",
     "check_permissions",

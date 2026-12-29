@@ -16,8 +16,6 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 // A speech engine in an app of its own (Kokoro TTS, CosyVoice) that synthesizes
 // through its content provider instead of the system TTS API: the system engine
@@ -32,7 +30,7 @@ class SynthesisAppClient(
 ) {
     private val authority = "$packageName.synthesis"
 
-    class Speech(val wav: ByteArray, val words: JSONArray)
+    class Speech(val clip: PcmClip, val words: JSONArray)
 
     class SynthesisException(message: String) : IOException(message)
 
@@ -153,17 +151,6 @@ class SynthesisAppClient(
                 throw SynthesisException("$appName stream ended early")
             }
         }
-        return Speech(wav(pcm.toByteArray()), words)
-    }
-
-    // 16-bit mono PCM in a WAV container, for decodeAudioData.
-    private fun wav(pcm: ByteArray): ByteArray {
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()); putInt(36 + pcm.size); put("WAVE".toByteArray())
-            put("fmt ".toByteArray()); putInt(16); putShort(1); putShort(1)
-            putInt(sampleRate); putInt(sampleRate * 2); putShort(2); putShort(16)
-            put("data".toByteArray()); putInt(pcm.size)
-        }
-        return header.array() + pcm
+        return Speech(PcmClip.fromPcm(pcm.toByteArray(), sampleRate), words)
     }
 }

@@ -6,7 +6,14 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 import { CosyVoiceSpeechProvider } from '@/services/tts/providers/cosyvoice';
 import { SpeechSynthesisPermanentError } from '@/services/tts/providers/types';
 
-const wav = (samples: number) => btoa(String.fromCharCode(...new Uint8Array(44 + samples * 2)));
+// The plugin's answer: a clip it holds, whose speech is all but the first 240 samples.
+const speech = (samples: number, words: number[][] = []) => ({
+  clip: 7,
+  startSample: 240,
+  speechSamples: Math.max(0, samples - 240),
+  totalSamples: samples,
+  words,
+});
 
 const req = (text: string, voice = 'cosyvoice:ru-RU:anastasia', lang = 'ru') => ({
   lang,
@@ -35,7 +42,7 @@ describe('CosyVoiceSpeechProvider', () => {
       }
       if (cmd === 'plugin:native-tts|cosyvoice_synthesize') {
         synthesized.push(args);
-        return Promise.resolve({ audio: wav(samples), words: [] });
+        return Promise.resolve(speech(samples));
       }
       return Promise.reject(new Error(`unexpected ${cmd}`));
     });
@@ -63,12 +70,12 @@ describe('CosyVoiceSpeechProvider', () => {
   });
 
   it('synthesizes with the bare voice id and the language of the voice', async () => {
-    const { audio, boundaries } = await provider.synthesize(
+    const { clip, boundaries } = await provider.synthesize(
       req('Guten Tag.', 'cosyvoice:en-US:my1', 'en'),
       new AbortController().signal,
     );
     expect(synthesized).toEqual([{ id: '1', text: 'Guten Tag.', voice: 'my1', language: 'en-US' }]);
-    expect(audio.byteLength).toBe(44 + 4800);
+    expect(clip).toEqual({ id: 7, trimStartSec: 0.01, durationSec: 0.09 });
     // The model gives no word timings: the sentence is highlighted instead.
     expect(boundaries).toEqual([]);
   });
@@ -96,7 +103,7 @@ describe('CosyVoiceSpeechProvider', () => {
     invokeMock.mockImplementation((_cmd: string, args: Record<string, string>) => {
       synthesized.push(args);
       return new Promise((resolve) => {
-        finish.push(() => resolve({ audio: wav(samples), words: [] }));
+        finish.push(() => resolve(speech(samples)));
       });
     });
     const flush = () => new Promise((resolve) => setTimeout(resolve, 0));

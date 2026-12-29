@@ -1,4 +1,5 @@
 import { NativeAudioPlayer } from './NativeAudioPlayer';
+import { NativePcmPlayer } from './NativePcmPlayer';
 import { TTSClient, TTSCapabilities, TTSMessageEvent } from './TTSClient';
 import { TTSWordBoundary } from '@/libs/edgeTTS';
 import { MULTILINGUAL_LANG, TTSGranularity, TTSMark, TTSVoice } from './types';
@@ -45,6 +46,8 @@ import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioP
 
 export { DEFAULT_SENTENCE_GAP_SEC };
 const TICKS_PER_SECOND = 10_000_000;
+
+type SynthesizedAudio = { data: ArrayBuffer } & Pick<SpeechSynthesisResult, 'boundaries' | 'clip'>;
 
 // How many consecutive unreachable sentences (offline with nothing cached, or
 // a persistent service failure) to skip before stopping. A cached chapter
@@ -121,8 +124,9 @@ export class BufferedTTSClient implements TTSClient {
   // session makes Now Playing, pause-slot retention, AirPods routing, and the
   // mute switch behave like a music app — the WebAudio path renders in
   // WebKit's GPU process under a session the app cannot own. Everywhere else
-  // the gapless time-stretched WebAudio pipeline stays.
-  #player: WebAudioPlayer | NativeAudioPlayer;
+  // the gapless time-stretched WebAudio pipeline stays, except for audio that
+  // is in the app process already (SpeechProvider.nativeClips).
+  #player: WebAudioPlayer | NativeAudioPlayer | NativePcmPlayer;
   #activeGeneration: number | null = null;
   #activeQueue: AsyncQueue<SpeakQueueEvent> | null = null;
   #chunkMeta: ChunkMeta[] = [];
@@ -149,7 +153,11 @@ export class BufferedTTSClient implements TTSClient {
     this.name = provider.id;
     this.controller = controller;
     this.appService = appService;
-    this.#player = appService?.isIOSApp ? new NativeAudioPlayer() : new WebAudioPlayer();
+    this.#player = provider.nativeClips
+      ? new NativePcmPlayer()
+      : appService?.isIOSApp
+        ? new NativeAudioPlayer()
+        : new WebAudioPlayer();
   }
 
   async init(): Promise<boolean> {
@@ -178,18 +186,18 @@ export class BufferedTTSClient implements TTSClient {
     voiceId: string,
     signal: AbortSignal,
     maxAttempts = 3,
-  ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> => {
+  ): Promise<SynthesizedAudio | undefined> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (signal.aborted) return undefined;
       try {
         // Rate is deliberately absent from the request: the provider
         // synthesizes at rate 1.0 and playout applies the playback rate.
-        const { audio, boundaries } = await this.provider.synthesize(
+        const { audio, boundaries, clip } = await this.provider.synthesize(
           { lang, text, voice: voiceId, pitch: this.#pitch },
           signal,
         );
-        return { data: audio, boundaries };
+        return { data: audio, boundaries, clip };
       } catch (err) {
         if (err instanceof SpeechSynthesisPermanentError) throw err;
         if (err instanceof SpeechSynthesisFatalError) throw err;
@@ -529,7 +537,7 @@ export class BufferedTTSClient implements TTSClient {
           pitch: this.#pitch,
         };
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
-        let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
+        let audio: SynthesizedAudio | undefined;
         try {
           audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
         } catch (error) {
@@ -566,6 +574,32 @@ export class BufferedTTSClient implements TTSClient {
         if (!audio || signal.aborted || this.#activeGeneration !== generation) return;
         this.#consecutiveSkips = 0;
         this.#recordDurations(voiceId, mark.text, audio.boundaries);
+
+        if (this.#player instanceof NativePcmPlayer) {
+          const { clip } = audio;
+          if (!clip) throw new Error(`${this.provider.label} returned no native audio`);
+          this.#recordDurations(voiceId, mark.text, audio.boundaries, clip.durationSec);
+          const ready = await this.#player.waitUntilReady(generation);
+          if (!ready || signal.aborted) return;
+          // Before enqueue: the chunk-start event can come before it returns.
+          const index = chunkMeta.length;
+          chunkMeta.push({
+            mark,
+            boundaries: alignBoundariesToSpeech(audio.boundaries, clip.trimStartSec),
+            trimStartSec: clip.trimStartSec,
+            trimmedDurationSec: clip.durationSec,
+            req,
+          });
+          try {
+            await this.#player.scheduleClip(generation, index, clip, {
+              gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
+            });
+          } catch (error) {
+            console.warn('Failed to enqueue TTS audio for:', mark.text, error);
+            queue.push({ kind: 'chunk-skip', markName: mark.name });
+          }
+          continue;
+        }
 
         if (this.#player instanceof NativeAudioPlayer) {
           // Native playout: no decode/time-stretch here — the raw MP3 goes to the
@@ -799,9 +833,9 @@ export class BufferedTTSClient implements TTSClient {
   async setRate(rate: number) {
     // Web path: applied client-side via time-stretch (Sonic) at schedule time;
     // takes effect on the next speak() session (the controller restarts
-    // playback on rate changes). Native path: applied live by the AVPlayer.
+    // playback on rate changes). Native paths: applied live by the player.
     this.#rate = rate;
-    if (this.#player instanceof NativeAudioPlayer) {
+    if (!(this.#player instanceof WebAudioPlayer)) {
       await this.#player.setRate(rate);
     }
   }
@@ -999,12 +1033,13 @@ export class BufferedTTSClient implements TTSClient {
       wordBoundaries: true,
       mediaClock: true,
       gapControl: true,
-      // The native player time-stretches live; the web path bakes the rate
+      // The native players time-stretch live; the web path bakes the rate
       // into the scheduled buffers, so it needs a session restart.
-      liveRateChange: this.#player instanceof NativeAudioPlayer,
-      // Only the web path carries an audio clock across sessions; the native
-      // queue starts each session fresh, so its paragraph pause stays with the
-      // controller.
+      liveRateChange: !(this.#player instanceof WebAudioPlayer),
+      nativePlayout: this.#player instanceof NativePcmPlayer,
+      // The AVPlayer queue starts each session fresh, so its paragraph pause
+      // stays with the controller. The others carry an audio clock across
+      // sessions.
       scheduledGaps: !(this.#player instanceof NativeAudioPlayer),
       windowedPrefetch: !!this.provider.prefetch,
       preloadsAudio: true,

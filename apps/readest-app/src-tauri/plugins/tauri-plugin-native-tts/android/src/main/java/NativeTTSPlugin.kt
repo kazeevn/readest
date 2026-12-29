@@ -10,7 +10,6 @@ import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
-import android.util.Base64
 import android.util.Log
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -140,6 +139,16 @@ class AppSynthesizeArgs {
 @InvokeArg
 class AppCancelArgs {
     var id: String? = null
+}
+
+@InvokeArg
+class PcmControlArgs {
+    var action: String? = null
+    var session: Long? = null
+    var clip: Int? = null
+    var index: Int? = null
+    var gapMs: Double? = null
+    var rate: Double? = null
 }
 
 @InvokeArg
@@ -663,13 +672,75 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     // Engines in apps of their own, synthesized ahead through their content
-    // providers and played by the web audio pipeline (see SynthesisAppClient).
+    // providers (see SynthesisAppClient). The page gets the id of a sentence's
+    // audio, which stays here, and has PcmPlayer play it.
     // No Rust commands: invoked as plugin:native-tts|kokoro_* and cosyvoice_*,
     // which reach these camelCased methods.
     private val kokoro = SynthesisAppClient(
         activity.applicationContext, "io.github.kazeevn.kokorotts", "Kokoro TTS")
     private val cosyVoice = SynthesisAppClient(
         activity.applicationContext, "io.github.kazeevn.cosyvoice", "CosyVoice")
+
+    private val pcmClips = PcmClipStore()
+    private val pcmPlayer = PcmPlayer { type, session, index, positionMs ->
+        activity.runOnUiThread {
+            trigger("pcm_events", JSObject().apply {
+                put("type", type)
+                put("session", session)
+                put("index", index)
+                put("positionMs", positionMs)
+            })
+        }
+    }
+
+    // A session is one the page has numbered; what comes late for another one
+    // is ignored.
+    @Command
+    fun pcmControl(invoke: Invoke) {
+        val args = invoke.parseArgs(PcmControlArgs::class.java)
+        val session = args.session ?: 0L
+        val rate = (args.rate ?: 1.0).toFloat()
+        when (args.action) {
+            "start" -> {
+                cancelIdleTimer()
+                MediaPlaybackService.playoutControl = ::controlPlayout
+                pcmPlayer.start(session, args.gapMs ?: 0.0, rate)
+            }
+            "enqueue" -> {
+                val clip = args.clip?.let(pcmClips::get) ?: return invoke.reject("No clip ${args.clip}")
+                pcmPlayer.enqueue(session, args.index ?: 0, clip, args.gapMs ?: 0.0) { accepted ->
+                    if (accepted) invoke.resolve() else invoke.reject("Session $session is over")
+                }
+                return
+            }
+            "end" -> pcmPlayer.end(session)
+            "abort" -> pcmPlayer.abort(session)
+            "pause" -> pcmPlayer.pause(session)
+            "resume" -> pcmPlayer.resume(session)
+            "set-rate" -> pcmPlayer.setSpeed(rate)
+            "position" -> {
+                pcmPlayer.position { position ->
+                    invoke.resolve(JSObject().apply {
+                        put("index", position.index)
+                        put("positionMs", position.positionMs)
+                        put("playing", position.playing)
+                    })
+                }
+                return
+            }
+            else -> return invoke.reject("Unknown action: ${args.action}")
+        }
+        invoke.resolve()
+    }
+
+    // What the page needs to know of a synthesized sentence.
+    private fun speechResult(clip: PcmClip, words: JSONArray) = JSObject().apply {
+        put("clip", pcmClips.add(clip))
+        put("startSample", clip.startSample)
+        put("speechSamples", clip.samples.size)
+        put("totalSamples", clip.totalSamples)
+        put("words", words)
+    }
 
     @Command
     fun kokoroVoices(invoke: Invoke) = appVoices(kokoro, invoke)
@@ -729,12 +800,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
         coroutineScope.launch {
             try {
                 val speech = mlKit.synthesize(args.id ?: "", args.text ?: "", args.voice ?: "")
-                val audio = withContext(Dispatchers.Default) { Base64.encodeToString(speech.wav, Base64.NO_WRAP) }
-                invoke.resolve(JSObject().apply {
-                    put("audio", audio)
-                    put("words", speech.words)
-                    put("standIn", speech.standIn)
-                })
+                invoke.resolve(speechResult(speech.clip, speech.words).apply { put("standIn", speech.standIn) })
             } catch (e: Exception) {
                 Log.w(TAG, "ML Kit synthesis failed", e)
                 invoke.reject(e.message ?: "Synthesis failed")
@@ -771,10 +837,7 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val speech = app.synthesize(args.id ?: "", args.text ?: "", args.voice ?: "", args.language)
-                invoke.resolve(JSObject().apply {
-                    put("audio", Base64.encodeToString(speech.wav, Base64.NO_WRAP))
-                    put("words", speech.words)
-                })
+                invoke.resolve(speechResult(speech.clip, speech.words))
             } catch (e: Exception) {
                 Log.w(TAG, "Synthesis in the engine's app failed", e)
                 invoke.reject(e.message ?: "Synthesis failed")
@@ -1040,24 +1103,28 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
             player.addListener(playoutListener)
             player.setPlaybackSpeed(playoutRate)
             playoutPlayer = player
-            // The same as the "resume" and "pause" actions, for the media
-            // service to call while the WebView is frozen (#8141). Each is
-            // reported ahead of the Play or Pause the service relays next, a
-            // pause with where the audio stopped, so the page's clock neither
-            // counts the frozen time as played nor misses what played on.
-            MediaPlaybackService.playoutControl = { play ->
-                val current = playoutPlayer
-                if (play) {
-                    current?.play()
-                    if (current != null && playoutCurrentIndex >= 0) {
-                        emitPlayoutEvent("resumed", playoutCurrentIndex)
-                    }
-                } else if (current != null) {
-                    current.pause()
-                    if (playoutCurrentIndex >= 0) {
-                        emitPlayoutEvent("paused", playoutCurrentIndex, current.currentPosition)
-                    }
-                }
+            MediaPlaybackService.playoutControl = ::controlPlayout
+        }
+    }
+
+    // The same as the "resume" and "pause" actions, for the media service to
+    // call while the WebView is frozen (#8141). Each is reported ahead of the
+    // Play or Pause the service relays next, a pause with where the audio
+    // stopped, so the page's clock neither counts the frozen time as played nor
+    // misses what played on.
+    private fun controlPlayout(play: Boolean) {
+        if (pcmPlayer.active) {
+            pcmPlayer.control(play)
+            return
+        }
+        val current = playoutPlayer ?: return
+        if (play) {
+            current.play()
+            if (playoutCurrentIndex >= 0) emitPlayoutEvent("resumed", playoutCurrentIndex)
+        } else {
+            current.pause()
+            if (playoutCurrentIndex >= 0) {
+                emitPlayoutEvent("paused", playoutCurrentIndex, current.currentPosition)
             }
         }
     }
@@ -1304,6 +1371,8 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
             MediaPlaybackService.playoutControl = null
             playoutPlayer?.release()
             playoutPlayer = null
+            pcmPlayer.close()
+            pcmClips.clear()
             kokoro.release()
             cosyVoice.release()
             mlKit.release()

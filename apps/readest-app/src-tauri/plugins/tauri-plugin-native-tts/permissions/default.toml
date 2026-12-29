@@ -29,6 +29,7 @@ permissions = [
   "allow-mlkit-prepare",
   "allow-mlkit-synthesize",
   "allow-mlkit-cancel",
+  "allow-pcm-control",
   "allow-register-listener",
   "allow-remove-listener",
   "allow-check-permissions",

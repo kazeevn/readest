@@ -6,7 +6,14 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 import { MLKitSpeechProvider } from '@/services/tts/providers/mlkit';
 import { eventDispatcher } from '@/utils/event';
 
-const wav = (samples: number) => btoa(String.fromCharCode(...new Uint8Array(44 + samples * 2)));
+// The plugin's answer: a clip it holds, whose speech is all but the first 240 samples.
+const speech = (samples: number, words: number[][] = []) => ({
+  clip: 7,
+  startSample: 240,
+  speechSamples: Math.max(0, samples - 240),
+  totalSamples: samples,
+  words,
+});
 
 const speak = (provider: MLKitSpeechProvider, text: string, voice = 'mlkit:en-us-x-star02') =>
   provider.synthesize({ lang: 'en', text, voice, pitch: 1 }, new AbortController().signal);
@@ -37,7 +44,7 @@ describe('MLKitSpeechProvider', () => {
       }
       if (cmd === 'plugin:native-tts|mlkit_synthesize') {
         synthesized.push(args);
-        return { audio: wav(24000), words, standIn };
+        return { ...speech(24000, words), standIn };
       }
       throw new Error(`unexpected ${cmd}`);
     });
@@ -68,9 +75,9 @@ describe('MLKitSpeechProvider', () => {
       [0, 0, 5],
       [12000, 6, 11],
     ];
-    const { audio, boundaries } = await speak(provider, 'Hello there');
+    const { clip, boundaries } = await speak(provider, 'Hello there');
     expect(synthesized).toEqual([{ id: '1', text: 'Hello there', voice: 'en-us-x-star02' }]);
-    expect(audio.byteLength).toBe(44 + 48000);
+    expect(clip).toEqual({ id: 7, trimStartSec: 0.01, durationSec: 0.99 });
     expect(boundaries).toEqual([
       { offset: 0, duration: 5_000_000, text: 'Hello' },
       { offset: 5_000_000, duration: 5_000_000, text: 'there' },
