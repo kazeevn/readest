@@ -13,6 +13,9 @@ import type { NotebookTab } from '@/store/notebookStore';
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (s: string) => s }));
 vi.mock('@/hooks/useResponsiveSize', () => ({ useResponsiveSize: (size: number) => size }));
 
+vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: {} }) }));
+vi.mock('@/app/reader/hooks/useBookXRay', () => ({ useBookXRay: () => null }));
+
 afterEach(cleanup);
 
 const renderHeader = (activeTab: NotebookTab) =>
@@ -38,8 +41,17 @@ it('opens Manage Dictionaries from the Dictionary tab header', () => {
   });
 });
 
-it.each(['notes', 'ai', 'xray'] as const)('has no gear in the %s tab header', (tab) => {
+it.each(['notes', 'ai'] as const)('has no gear in the %s tab header', (tab) => {
   renderHeader(tab);
   expect(screen.queryByRole('button', { name: 'Manage Dictionaries' })).toBeNull();
   expect(screen.getAllByRole('button').map((b) => b.title)).toEqual(['Close', 'Pin Notebook']);
+});
+
+it('offers import in the empty X-Ray tab header without a settings gear', () => {
+  renderHeader('xray');
+  expect(screen.getAllByRole('button').map((b) => b.title)).toEqual([
+    'Close',
+    'Pin Notebook',
+    'Import X-Ray',
+  ]);
 });
