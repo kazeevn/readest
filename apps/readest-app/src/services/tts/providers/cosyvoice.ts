@@ -20,8 +20,9 @@ export class CosyVoiceSpeechProvider extends OnDeviceSpeechProvider {
   // Hardly faster than playback, and slower than it for a short sentence: a
   // run of those (dialogue) lives off what longer ones left ready.
   protected override readonly readyAhead = 6;
-  // The language model reads the next sentence while this one is rendered.
-  protected override readonly inFlight = 2;
+  // If the next sentence is short, the language model can start a third
+  // while the first is still rendering.
+  protected override readonly inFlight = 3;
   #defaultVoice = '';
 
   protected async listVoices() {

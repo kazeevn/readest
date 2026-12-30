@@ -98,7 +98,7 @@ describe('CosyVoiceSpeechProvider', () => {
     expect(synthesized.map((args) => args['text'])).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
   });
 
-  it('has the app work on two sentences at once, in reading order', async () => {
+  it('keeps three CosyVoice requests in flight and refills in reading order', async () => {
     const finish: (() => void)[] = [];
     invokeMock.mockImplementation((_cmd: string, args: Record<string, string>) => {
       synthesized.push(args);
@@ -114,9 +114,9 @@ describe('CosyVoiceSpeechProvider', () => {
       new AbortController().signal,
     );
     await flush();
-    expect(texts()).toEqual(['a', 'b']);
+    expect(texts()).toEqual(['a', 'b', 'c']);
     finish[0]!();
     await flush();
-    expect(texts()).toEqual(['a', 'b', 'c']);
+    expect(texts()).toEqual(['a', 'b', 'c', 'd']);
   });
 });
