@@ -120,6 +120,8 @@ export interface SpeechProvider {
   // The audio stays in the native-tts plugin (SpeechSynthesisResult.clip) and
   // plays there (NativePcmPlayer).
   readonly nativeClips?: boolean;
+  // Number of recently enqueued native clips to reuse during continuous reading.
+  readonly recentClipLimit?: number;
   // Whether synthesized audio may be persisted. Some services forbid
   // storing their output; CachingProvider bypasses the store when false.
   readonly cacheable?: boolean;

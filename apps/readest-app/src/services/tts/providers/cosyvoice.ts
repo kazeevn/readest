@@ -23,6 +23,9 @@ export class CosyVoiceSpeechProvider extends OnDeviceSpeechProvider {
   // If the next sentence is short, the language model can start a third
   // while the first is still rendering.
   protected override readonly inFlight = 3;
+  // Short replies often repeat. Play the same clip again without waiting
+  // behind the three sentences already submitted to the engine.
+  readonly recentClipLimit = 6;
   #defaultVoice = '';
 
   protected async listVoices() {

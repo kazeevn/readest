@@ -4,6 +4,7 @@ const { invokeMock, listenMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), list
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock, addPluginListener: listenMock }));
 
 import { BufferedTTSClient } from '@/services/tts/BufferedTTSClient';
+import { CosyVoiceSpeechProvider } from '@/services/tts/providers/cosyvoice';
 import { NativePcmPlayer } from '@/services/tts/NativePcmPlayer';
 import type { SpeechProvider } from '@/services/tts/providers/types';
 import type { TTSController } from '@/services/tts/TTSController';
@@ -99,6 +100,17 @@ describe('NativePcmPlayer', () => {
     expect(await waiting).toBe(false);
   });
 
+  test('a rejected clip leaves space for its replacement', async () => {
+    const { player, session } = await start();
+    for (let i = 0; i < 4; i++) await player.scheduleClip(session, i, clip(i), { gapSec: 0 });
+    invokeMock.mockRejectedValueOnce({ message: 'No clip 4' });
+    await expect(player.scheduleClip(session, 4, clip(4), { gapSec: 0 })).rejects.toBeDefined();
+    let ready = false;
+    void player.waitUntilReady(session).then((value) => (ready = value));
+    await flush();
+    expect(ready).toBe(true);
+  });
+
   test('runs the clock in the time of the original audio, at the playback rate', async () => {
     const { player, session } = await start();
     await player.setRate(1.5);
@@ -175,5 +187,91 @@ describe('BufferedTTSClient with clips the plugin holds', () => {
     expect(codes).toEqual(['boundary', 'boundary', 'end']);
     expect(dispatchSpeakMark).toHaveBeenCalledTimes(2);
     expect(did('abort')).toEqual([]);
+  });
+});
+
+describe('CosyVoice clip reuse', () => {
+  let client: BufferedTTSClient;
+  let synthesized: string[];
+  let expired: number | undefined;
+
+  beforeEach(async () => {
+    synthesized = [];
+    expired = undefined;
+    invokeMock.mockImplementation(async (cmd: string, args: Call) => {
+      if (cmd.endsWith('_voices')) {
+        return { voices: ['v', 'w'], names: ['V', 'W'], languages: ['en-US'], defaultVoice: 'v' };
+      }
+      if (cmd.endsWith('_synthesize')) {
+        const clip = synthesized.push(String(args['text']).trim());
+        return { clip, startSample: 0, speechSamples: 24000, totalSamples: 24000, words: [] };
+      }
+      calls.push(args);
+      if (args.action === 'enqueue' && args['clip'] === expired)
+        throw { message: 'No clip ' + expired };
+      return args.action === 'position' ? position : undefined;
+    });
+    client = new BufferedTTSClient(new CosyVoiceSpeechProvider());
+    await client.init();
+  });
+
+  const read = async (lines: string[]) => {
+    const signal = new AbortController();
+    const ssml =
+      '<speak xml:lang="en">' +
+      lines.map((line, i) => `<mark name="${i}"/>${line}`).join('') +
+      '</speak>';
+    for await (const _event of client.speak(ssml, signal.signal, true)) {
+      // The controller preloads before speaking.
+    }
+    const finished = (async () => {
+      for await (const _event of client.speak(ssml, signal.signal)) {
+        // Drain playback events.
+      }
+    })();
+    await flush();
+    const session = did('start').at(-1)!['session'];
+    expect(did('end').at(-1)?.['session']).toBe(session);
+    emit({ type: 'session-end', session, index: -1, positionMs: 0 });
+    await finished;
+    signal.abort();
+  };
+
+  const ids = () => did('enqueue').map((call) => call['clip']);
+
+  test('queues a repeated line in order without submitting it behind later lines', async () => {
+    await read(['Wait.', 'Wait.', 'Two.', 'Three.', 'Four.']);
+    expect(ids()).toEqual([1, 1, 2, 3, 4]);
+    expect(synthesized).toEqual(['Wait.', 'Two.', 'Three.', 'Four.']);
+  });
+
+  test('retains clips across paragraph handover but clears them on stop', async () => {
+    await read(['Wait.']);
+    await client.stop(true);
+    await read(['Wait.']);
+    await client.stop();
+    await read(['Wait.']);
+    expect(ids()).toEqual([1, 1, 2]);
+  });
+
+  test('replaces an evicted native clip once at the same playback index', async () => {
+    await read(['Wait.']);
+    expired = 1;
+    await read(['Wait.', 'Next.']);
+    expect(ids()).toEqual([1, 1, 3, 2]);
+    expect(did('enqueue').map((call) => call['index'])).toEqual([0, 0, 0, 1]);
+    expect(synthesized).toEqual(['Wait.', 'Next.', 'Wait.']);
+  });
+
+  test('does not reuse a line spoken by a different character', async () => {
+    await read(['Wait.', '<voice name="cosyvoice:en-US:w">Wait.</voice>', 'Wait.']);
+    expect(ids()).toEqual([1, 2, 1]);
+  });
+
+  test('only keeps the six most recent clips', async () => {
+    await read(['One.', 'Two.', 'Three.', 'Four.']);
+    await read(['Five.', 'Six.', 'Seven.']);
+    await read(['Two.', 'One.']);
+    expect(ids()).toEqual([1, 2, 3, 4, 5, 6, 7, 2, 8]);
   });
 });

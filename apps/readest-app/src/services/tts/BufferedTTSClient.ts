@@ -143,6 +143,8 @@ export class BufferedTTSClient implements TTSClient {
   #preparedChunks = new Map<string, Promise<PreparedChunk>>();
   // The prepared key of the playing paragraph's first sentence: no longer ahead.
   #playingParagraphKey: string | null = null;
+  // Native clips play at any rate. The audio itself stays in Android's clip store.
+  #recentClips = new Map<string, SynthesizedAudio>();
 
   constructor(
     provider: SpeechProvider,
@@ -406,7 +408,10 @@ export class BufferedTTSClient implements TTSClient {
       const voice = await this.#voiceFor(mark.language, mark.voice);
       reqs.push({ lang: mark.language, text: mark.text, voice, pitch: this.#pitch });
     }
-    return reqs;
+    // Skip repeats in both paragraph preloads and the current lookahead.
+    return this.#recentClips.size
+      ? reqs.filter((req) => !this.#recentClips.has(this.#preparedKey(req, 1)))
+      : reqs;
   }
 
   // The marks from `from` within `horizonSec` of estimated audio (at least the
@@ -520,7 +525,8 @@ export class BufferedTTSClient implements TTSClient {
     const rate = this.#rate;
     try {
       await this.#noteParts(marks);
-      for (const [index, mark] of marks.entries()) {
+      for (let index = 0; index < marks.length; index++) {
+        const mark = marks[index]!;
         if (signal.aborted || this.#activeGeneration !== generation) return;
         await this.#prefetchAhead(marks, index, signal);
         // Voices resolve per mark: mixed-language sections speak (and record
@@ -537,9 +543,13 @@ export class BufferedTTSClient implements TTSClient {
           pitch: this.#pitch,
         };
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
+        const limit = this.provider.recentClipLimit;
+        const key = limit ? this.#preparedKey(req, 1) : undefined;
+        const recent = key ? this.#recentClips.get(key) : undefined;
         let audio: SynthesizedAudio | undefined;
         try {
-          audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
+          audio =
+            recent ?? (await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal));
         } catch (error) {
           if (error instanceof SpeechSynthesisFatalError) {
             // Nothing later can succeed either (e.g. the daily quota is used up).
@@ -582,7 +592,7 @@ export class BufferedTTSClient implements TTSClient {
           const ready = await this.#player.waitUntilReady(generation);
           if (!ready || signal.aborted) return;
           // Before enqueue: the chunk-start event can come before it returns.
-          const index = chunkMeta.length;
+          const clipIndex = chunkMeta.length;
           chunkMeta.push({
             mark,
             boundaries: alignBoundariesToSpeech(audio.boundaries, clip.trimStartSec),
@@ -591,10 +601,26 @@ export class BufferedTTSClient implements TTSClient {
             req,
           });
           try {
-            await this.#player.scheduleClip(generation, index, clip, {
+            await this.#player.scheduleClip(generation, clipIndex, clip, {
               gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
             });
+            if (limit && key && !signal.aborted && this.#activeGeneration === generation) {
+              this.#recentClips.delete(key);
+              this.#recentClips.set(key, audio);
+              if (this.#recentClips.size > limit) {
+                this.#recentClips.delete(this.#recentClips.keys().next().value!);
+              }
+            }
           } catch (error) {
+            chunkMeta.pop();
+            // Android may have evicted the samples. Retry this mark once with fresh speech.
+            const message =
+              error && typeof error === 'object' && 'message' in error ? error.message : error;
+            if (recent && key && message === `No clip ${clip.id}`) {
+              this.#recentClips.delete(key);
+              index--;
+              continue;
+            }
             console.warn('Failed to enqueue TTS audio for:', mark.text, error);
             queue.push({ kind: 'chunk-skip', markName: mark.name });
           }
@@ -790,6 +816,7 @@ export class BufferedTTSClient implements TTSClient {
     // A handover (the next paragraph starting) keeps what was prepared for it.
     if (!handover) {
       this.#preparedChunks.clear();
+      this.#recentClips.clear();
       this.#playingParagraphKey = null;
     }
     await this.stopInternal();
@@ -843,12 +870,14 @@ export class BufferedTTSClient implements TTSClient {
   async setPitch(pitch: number) {
     // Passed through to the provider per synthesis request (Edge accepts
     // pitch in [0.5 .. 1.5]).
+    if (pitch !== this.#pitch) this.#recentClips.clear();
     this.#pitch = pitch;
   }
 
   async setVoice(voice: string) {
     const selectedVoice = this.voices.find((v) => v.id === voice);
     if (selectedVoice) {
+      this.#recentClips.clear();
       this.#currentVoiceId = selectedVoice.id;
     }
   }
@@ -1071,6 +1100,7 @@ export class BufferedTTSClient implements TTSClient {
   async shutdown(): Promise<void> {
     await this.stopInternal();
     this.#preparedChunks.clear();
+    this.#recentClips.clear();
     await this.#player.shutdown();
     await this.closeProvider();
     this.initialized = false;

@@ -121,7 +121,10 @@ export class NativePcmPlayer implements TTSAudioPlayer {
       });
     } catch (err) {
       // Stopped meanwhile: not a failure.
-      if (this.#session === session) throw err;
+      if (this.#session !== session) return;
+      // A rejected enqueue must not occupy a slot while the scheduler retries it.
+      session.clips.length = index;
+      throw err;
     }
   }
 
